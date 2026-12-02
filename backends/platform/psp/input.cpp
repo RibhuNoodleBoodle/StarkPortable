@@ -62,11 +62,13 @@ inline bool Button::getEvent(Common::Event &event, PspEvent &pspEvent, bool down
 		event.type = down ? Common::EVENT_KEYDOWN : Common::EVENT_KEYUP;
 		event.kbd.keycode = _key;
 		event.kbd.ascii = _ascii;
-		event.kbd.flags |= _flag;
+		event.kbd.flags = down ? _flag : 0;
 		return true;
 	} else if (_flag) {	// handle flag only events
 		event.type = down ? Common::EVENT_KEYDOWN : Common::EVENT_KEYUP;
-		event.kbd.flags |= down ? _flag : 0;
+		event.kbd.keycode = Common::KEYCODE_INVALID;
+		event.kbd.ascii = 0;
+		event.kbd.flags = down ? _flag : 0;
 		return true;
 	}
 	return false;
@@ -432,7 +434,7 @@ bool InputHandler::getAllInputs(Common::Event &event) {
 	sceCtrlPeekBufferPositive(&pad, 1);	// Peek doesn't sleep. Read sleeps the thread
 
 	bool haveEvent;
-	//memset(&event, 0, sizeof(event));
+	event = Common::Event();
 
 	haveEvent = getEvent(event, pad);
 

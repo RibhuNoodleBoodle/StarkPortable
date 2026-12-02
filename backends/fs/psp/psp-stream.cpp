@@ -204,6 +204,7 @@ uint32 PspIoStream::read(void *ptr, uint32 len) {
 		PSP_DEBUG_PRINT("seeking from %x to %x\n", _physicalPos, _pos);
 		if (!physicalSeekFromCur(_pos - _physicalPos)) {
 			_error = true;
+			PowerMan.endCriticalSection();
 			return 0;
 		}
 	}
@@ -212,14 +213,17 @@ uint32 PspIoStream::read(void *ptr, uint32 len) {
 
 	PowerMan.endCriticalSection();
 
-	_physicalPos += ret;	// Update position
-	_pos = _physicalPos;
-
 	if (ret != (int)len) {	// error
 		PSP_ERROR("sceIoRead returned [0x%x] instead of len[0x%x]\n", ret, len);
 		_error = true;
 		_errorSource = 4;
 	}
+	if (ret < 0) {
+		return 0;
+	}
+
+	_physicalPos += ret;
+	_pos = _physicalPos;
 	return ret;
 }
 

@@ -54,7 +54,7 @@
 
 #include "backends/platform/psp/trace.h"
 
-uint32 __attribute__((aligned(16))) MasterGuRenderer::_displayList[2048];
+uint32 __attribute__((aligned(64))) MasterGuRenderer::_displayList[4096];
 
 const OSystem::GraphicsMode DisplayManager::_supportedModes[] = {
 	{ "Original Resolution", "Original Resolution", ORIGINAL_RESOLUTION },
@@ -305,7 +305,7 @@ void MasterGuRenderer::guInit() {
 	DEBUG_ENTER_FUNC();
 
 	sceGuInit();
-	sceGuStart(0, _displayList);
+	sceGuStart(0, UNCACHED(_displayList));
 
 	guProgramDisplayBufferSizes();
 
@@ -370,7 +370,7 @@ inline void MasterGuRenderer::guPreRender() {
 #endif /* ENABLE_RENDER_MEASURE */
 
 	_guStarts++;
-	sceGuStart(0, _displayList);
+	sceGuStart(0, UNCACHED(_displayList));
 	bindCurrentLcdBackBuffer();
 
 	sceGuOffset(2048 - (PSP_SCREEN_WIDTH / 2), 2048 - (PSP_SCREEN_HEIGHT / 2));
@@ -449,6 +449,14 @@ void MasterGuRenderer::finishSceneSegmentOnly() {
 
 void MasterGuRenderer::beginLcdPresentList(void *displayList) {
 	DEBUG_ENTER_FUNC();
+	if (!_nativeHoldsSema) {
+#ifdef USE_DISPLAY_CALLBACK
+		sleepUntilRenderFinished();
+		_renderSema.take();
+		_renderFinished = false;
+#endif
+		_nativeHoldsSema = true;
+	}
 	_guStarts++;
 	sceGuStart(GU_DIRECT, displayList);
 	bindCurrentLcdBackBuffer();
@@ -494,6 +502,7 @@ PspGuSession *PspGuSession::getBackendSession() {
 PspGuSession::PspGuSession() :
 		_displayManager(0),
 		_displayList(0),
+		_auxDisplayList(0),
 		_vertexArena(0),
 		_sceneColorPtr(0),
 		_sceneDepthPtr(0),
@@ -533,8 +542,12 @@ void PspGuSession::freeBuffers() {
 		_sceneColorRel = 0;
 	}
 	if (_displayList) {
-		free(_displayList);
+		free(CACHED(_displayList));
 		_displayList = 0;
+	}
+	if (_auxDisplayList) {
+		free(CACHED(_auxDisplayList));
+		_auxDisplayList = 0;
 	}
 	if (_vertexArena) {
 		free(_vertexArena);
@@ -651,8 +664,9 @@ bool PspGuSession::acquire(const char *ownerName) {
 	}
 
 	_displayList = (uint8 *)memalign(64, kDisplayListSize);
+	_auxDisplayList = (uint8 *)memalign(64, kAuxDisplayListSize);
 	_vertexArena = (uint8 *)memalign(64, kVertexArenaSize);
-	if (!_displayList || !_vertexArena) {
+	if (!_displayList || !_auxDisplayList || !_vertexArena) {
 		_stats.allocFailures++;
 		freeBuffers();
 		_displayManager->restoreScreenBackingAfterNative();
@@ -660,9 +674,12 @@ bool PspGuSession::acquire(const char *ownerName) {
 	}
 
 	memset(_displayList, 0, kDisplayListSize);
+	memset(_auxDisplayList, 0, kAuxDisplayListSize);
 	memset(_vertexArena, 0, kVertexArenaSize);
-	sceKernelDcacheWritebackRange(_displayList, kDisplayListSize);
-	sceKernelDcacheWritebackRange(_vertexArena, kVertexArenaSize);
+	// Write back and invalidate before GE/CPU write to uncached 0x48xxxxxx aliases.
+	sceKernelDcacheWritebackInvalidateRange(_displayList, kDisplayListSize);
+	sceKernelDcacheWritebackInvalidateRange(_auxDisplayList, kAuxDisplayListSize);
+	sceKernelDcacheWritebackInvalidateRange(_vertexArena, kVertexArenaSize);
 
 	_sceneColorRel = (void *)(uintptr)scOff;
 	_sceneDepthRel = (void *)(uintptr)sdOff;
@@ -725,7 +742,7 @@ bool PspGuSession::beginFrame() {
 	if (!_active || !_displayManager || _frameOpen || _suspended) {
 		return false;
 	}
-	_displayManager->getMasterGuRenderer().beginSceneSegment(_displayList);
+	_displayManager->getMasterGuRenderer().beginSceneSegment(UNCACHED(_displayList));
 	_vertexOffset = 0;
 	_frameOpen = true;
 	bindSceneRenderTarget();
@@ -794,11 +811,24 @@ bool PspGuSession::resumeSceneSegment() {
 	if (!_active || !_displayManager || _frameOpen || _suspended) {
 		return false;
 	}
-	_displayManager->getMasterGuRenderer().resumeSceneSegment(_displayList);
+	_displayManager->getMasterGuRenderer().resumeSceneSegment(UNCACHED(_displayList));
 	_vertexOffset = 0;
 	_frameOpen = true;
 	bindSceneRenderTarget();
 	return true;
+}
+
+void PspGuSession::releaseIdleRenderLock() {
+	if (!_active || !_displayManager) {
+		return;
+	}
+	if (_frameOpen) {
+		flushSceneSegment();
+	} else {
+		sceGuSync(0, 0);
+	}
+	_displayManager->getMasterGuRenderer().releaseNativeSemaIfIdle();
+	syncGlobalCounters();
 }
 
 bool PspGuSession::readSceneRectToRam(int rx, int ry, int rw, int rh, uint32 *dstRam, int dstStride) {
@@ -820,7 +850,7 @@ bool PspGuSession::readSceneRectToRam(int rx, int ry, int rw, int rh, uint32 *ds
 	const uint32 copyBytes = (uint32)dstStride * (uint32)rh * sizeof(uint32);
 	sceKernelDcacheWritebackInvalidateRange(dstRam, copyBytes);
 
-	sceGuStart(GU_DIRECT, _displayList);
+	sceGuStart(GU_DIRECT, UNCACHED(_auxDisplayList));
 	sceGuCopyImage(GU_PSM_8888, rx, ry, rw, rh, kSceneColorStride, _sceneColorPtr,
 	               0, 0, dstStride, dstRam);
 	sceGuTexSync();
@@ -949,11 +979,11 @@ bool PspGuSession::submitFrame(bool compositeOverlay) {
 	}
 	if (_frameOpen) {
 		flushSceneSegment();
-	} else if (!_sceneRendered) {
+	} else if (!_sceneRendered && !(compositeOverlay && _displayManager->hasAnyOverlayVisible())) {
 		return false;
 	}
 
-	_displayManager->getMasterGuRenderer().beginLcdPresentList(_displayList);
+	_displayManager->getMasterGuRenderer().beginLcdPresentList(UNCACHED(_auxDisplayList));
 	sceGuOffset(2048 - (kLcdWidth / 2), 2048 - (kLcdHeight / 2));
 	sceGuViewport(2048, 2048, kLcdWidth, kLcdHeight);
 	sceGuScissor(0, 0, kLcdWidth, kLcdHeight);
@@ -1249,12 +1279,8 @@ bool DisplayManager::renderAll() {
 		if (!isTimeToUpdate())
 			return false;
 
-		_masterGuRenderer.guPreRender();
 		_screen->setClean();
-		_nativeSession.emitLcdSceneBlitInActiveList();
-		renderOverlayClients(true);
-		_masterGuRenderer.guPostRender();
-		return true;
+		return _nativeSession.submitFrame(true);
 	}
 
 	// This is cheaper than checking time, so we do it first

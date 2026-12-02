@@ -323,6 +323,63 @@ void Buffer::copyFromArray(const byte *buffer, int pitch) {
 	copyFromRect(buffer, pitch, 0, 0, _sourceSize.width, _sourceSize.height);
 }
 
+namespace {
+
+void copyRowVram16(byte *dst, const byte *src, uint32 pixels) {
+	// PSP eDRAM rejects 8-bit sb and unaligned swl/swr stores; keep stores 16/32-bit aligned.
+	volatile uint16 *d16 = (volatile uint16 *)dst;
+	uint32 count = pixels;
+	if (((uintptr)d16 & 2u) && count > 0) {
+		*d16++ = ((uintptr)src & 1u) ? (uint16)(src[0] | (src[1] << 8)) : *(const uint16 *)src;
+		src += 2;
+		--count;
+	}
+	volatile uint32 *d32 = (volatile uint32 *)d16;
+	if (((uintptr)src & 3u) == 0) {
+		const uint32 *s32 = (const uint32 *)src;
+		while (count >= 2) {
+			*d32++ = *s32++;
+			count -= 2;
+		}
+		src = (const byte *)s32;
+	} else if (((uintptr)src & 1u) == 0) {
+		const uint16 *s16 = (const uint16 *)src;
+		while (count >= 2) {
+			*d32++ = (uint32)s16[0] | ((uint32)s16[1] << 16);
+			s16 += 2;
+			count -= 2;
+		}
+		src = (const byte *)s16;
+	} else {
+		while (count >= 2) {
+			*d32++ = (uint32)src[0] | ((uint32)src[1] << 8) | ((uint32)src[2] << 16) | ((uint32)src[3] << 24);
+			src += 4;
+			count -= 2;
+		}
+	}
+	if (count > 0) {
+		d16 = (volatile uint16 *)d32;
+		*d16 = ((uintptr)src & 1u) ? (uint16)(src[0] | (src[1] << 8)) : *(const uint16 *)src;
+	}
+}
+
+void copyRowVram32(byte *dst, const byte *src, uint32 pixels) {
+	volatile uint32 *d32 = (volatile uint32 *)dst;
+	if (((uintptr)src & 3u) == 0) {
+		const uint32 *s32 = (const uint32 *)src;
+		for (uint32 i = 0; i < pixels; ++i) {
+			d32[i] = s32[i];
+		}
+	} else {
+		for (uint32 i = 0; i < pixels; ++i) {
+			d32[i] = (uint32)src[0] | ((uint32)src[1] << 8) | ((uint32)src[2] << 16) | ((uint32)src[3] << 24);
+			src += 4;
+		}
+	}
+}
+
+} // namespace
+
 /* pitch is in bytes */
 void Buffer::copyFromRect(const byte *buf, uint32 pitch, int destX, int destY, uint32 recWidth, uint32 recHeight) {
 	// Removed silly clipping code
@@ -346,7 +403,22 @@ void Buffer::copyFromRect(const byte *buf, uint32 pitch, int destX, int destY, u
 	uint32 recWidthInBytes = _pixelFormat.pixelsToBytes(recWidth);
 	uint32 realWidthInBytes = _pixelFormat.pixelsToBytes(_width);
 
-	if (pitch == realWidthInBytes && pitch == recWidthInBytes) {
+	if (VramAllocator::isAddressInVram(_pixels) &&
+	    (_pixelFormat.bitsPerPixel == 16 || _pixelFormat.bitsPerPixel == 32)) {
+		if (_pixelFormat.bitsPerPixel == 16) {
+			do {
+				copyRowVram16(dst, buf, recWidth);
+				buf += pitch;
+				dst += realWidthInBytes;
+			} while (--recHeight);
+		} else {
+			do {
+				copyRowVram32(dst, buf, recWidth);
+				buf += pitch;
+				dst += realWidthInBytes;
+			} while (--recHeight);
+		}
+	} else if (pitch == realWidthInBytes && pitch == recWidthInBytes) {
 		//memcpy(dst, buf, _pixelFormat.pixelsToBytes(recHeight * recWidth));
 		PspMemory::fastCopy(dst, buf, _pixelFormat.pixelsToBytes(recHeight * recWidth));
 	} else {
@@ -475,8 +547,18 @@ void Buffer::deallocate() {
 void Buffer::clear() {
 	DEBUG_ENTER_FUNC();
 
-	if (_pixels)
-		memset(_pixels, 0, getSizeInBytes());
+	if (_pixels) {
+		const uint32 size = getSizeInBytes();
+		if (VramAllocator::isAddressInVram(_pixels) && ((uintptr)_pixels & 3u) == 0 && (size & 3u) == 0) {
+			volatile uint32 *dst = (volatile uint32 *)_pixels;
+			const uint32 words = size >> 2;
+			for (uint32 i = 0; i < words; ++i) {
+				dst[i] = 0;
+			}
+		} else {
+			memset(_pixels, 0, size);
+		}
+	}
 }
 
 /* Convert 4 bit images to match weird PSP format */

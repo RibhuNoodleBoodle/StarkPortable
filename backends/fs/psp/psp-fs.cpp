@@ -225,7 +225,7 @@ AbstractFSNode *PSPFilesystemNode::getParent() const {
 }
 
 Common::SeekableReadStream *PSPFilesystemNode::createReadStream() {
-	const uint32 READ_BUFFER_SIZE = 1024;
+	const uint32 READ_BUFFER_SIZE = 16 * 1024;
 
 	Common::SeekableReadStream *stream = PspIoStream::makeFromPath(getPath(), false);
 

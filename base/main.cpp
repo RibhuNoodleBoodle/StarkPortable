@@ -755,6 +755,56 @@ extern "C" int scummvm_main(int argc, const char * const argv[]) {
 			extensionSupportString[neonSupport].c_str());
 	}
 
+#ifdef __PSP__
+	// Auto-launch the game on PSP cold boot so debugging skips the launcher menu;
+	// Returning to Launcher inside the loop still opens launcherDialog() normally.
+	if (nullptr == ConfMan.getActiveDomain() && !ConfMan.hasKey("dump_all_dialogs")) {
+		Common::String autoTarget;
+		if (ConfMan.hasKey("lastselectedgame", Common::ConfigManager::kApplicationDomain)) {
+			Common::String lastGame = ConfMan.get("lastselectedgame", Common::ConfigManager::kApplicationDomain);
+			if (ConfMan.hasGameDomain(lastGame)) {
+				autoTarget = lastGame;
+			}
+		}
+		if (autoTarget.empty()) {
+			const Common::ConfigManager::DomainMap &domains = ConfMan.getGameDomains();
+			for (Common::ConfigManager::DomainMap::const_iterator it = domains.begin(); it != domains.end(); ++it) {
+				if (it->_value.contains("engineid") && it->_value.getVal("engineid").equalsIgnoreCase("stark")) {
+					autoTarget = it->_key;
+					break;
+				}
+				if (autoTarget.empty()) {
+					autoTarget = it->_key;
+				}
+			}
+		}
+		if (autoTarget.empty()) {
+			static const char *const kDefaultTljPaths[] = {
+				"ms0:/PSP/GAME/PortableStark/TLJ",
+				"ms0:/TLJ",
+				"TLJ"
+			};
+			for (uint i = 0; i < ARRAYSIZE(kDefaultTljPaths); ++i) {
+				Common::Path tljPath(kDefaultTljPaths[i], Common::Path::kNativeSeparator);
+				Common::FSNode dir(tljPath);
+				if (dir.isDirectory() && dir.getChild("x.xarc").exists()) {
+					autoTarget = "tlj";
+					ConfMan.addGameDomain(autoTarget);
+					ConfMan.set("gameid", "tlj", autoTarget);
+					ConfMan.set("engineid", "stark", autoTarget);
+					ConfMan.setPath("path", tljPath, autoTarget);
+					ConfMan.set("lastselectedgame", autoTarget, Common::ConfigManager::kApplicationDomain);
+					ConfMan.flushToDisk();
+					break;
+				}
+			}
+		}
+		if (!autoTarget.empty()) {
+			ConfMan.setActiveDomain(autoTarget);
+		}
+	}
+#endif
+
 	// Unless a game was specified, show the launcher dialog
 	if (nullptr == ConfMan.getActiveDomain() && !ConfMan.hasKey("dump_all_dialogs"))
 		launcherDialog();

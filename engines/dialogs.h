@@ -55,6 +55,7 @@ public:
 	~MainMenuDialog();
 
 	virtual void handleCommand(GUI::CommandSender *sender, uint32 cmd, uint32 data) override;
+	virtual void handleOtherEvent(const Common::Event &evt) override;
 
 	virtual void reflowLayout() override;
 

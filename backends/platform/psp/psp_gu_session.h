@@ -64,6 +64,7 @@ struct PspGuSessionStats {
 class PspGuSession {
 public:
 	static const uint32 kDisplayListSize = 131072;   // 128 KiB direct display list
+	static const uint32 kAuxDisplayListSize = 16384; // 16 KiB uncached present/readback list
 	static const uint32 kDisplayListReserve = 4096;  // 4 KiB safety reserve before finish
 	static const uint32 kVertexArenaSize = 262144;   // 256 KiB streamed vertex arena
 
@@ -116,7 +117,9 @@ public:
 	void flushDataRange(const void *ptr, uint32 bytes) const;
 
 	uint32 getDisplayListBytesUsed() const;
-	const uint8 *getDisplayListPtr() const { return _displayList; }
+	const uint8 *getDisplayListPtr() const {
+		return _displayList ? reinterpret_cast<const uint8 *>((uintptr)_displayList | 0x40000000u) : 0;
+	}
 	bool hasDisplayListHeadroom(uint32 neededBytes = 0) const;
 	uint32 getVertexOffset() const { return _vertexOffset; }
 	bool hasVertexHeadroom(uint32 neededBytes, uint32 alignment = 16) const {
@@ -135,6 +138,9 @@ public:
 
 	/** Resume an interrupted scene segment (e.g. after mid-frame screenshot readback) without swapping. */
 	bool resumeSceneSegment();
+
+	/** Flush any open scene segment and release the render semaphore so backend overlays can present. */
+	void releaseIdleRenderLock();
 
 	/** Synchronized VRAM->RAM readback of a cropped rectangle from the 320x240 scene target. */
 	bool readSceneRectToRam(int rx, int ry, int rw, int rh, uint32 *dstRam, int dstStride);
@@ -189,6 +195,7 @@ private:
 
 	DisplayManager *_displayManager;
 	uint8 *_displayList;
+	uint8 *_auxDisplayList;
 	uint8 *_vertexArena;
 	void *_sceneColorPtr;
 	void *_sceneDepthPtr;

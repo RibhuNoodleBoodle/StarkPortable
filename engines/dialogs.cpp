@@ -46,11 +46,10 @@
 #include "engines/metaengine.h"
 
 MainMenuDialog::MainMenuDialog(Engine *engine)
-	: GUI::Dialog("GlobalMenu"), _engine(engine) {
+	: GUI::Dialog("GlobalMenu"), _engine(engine), _logo(0) {
 	_backgroundType = GUI::ThemeEngine::kDialogBackgroundSpecial;
 
-#ifndef DISABLE_FANCY_THEMES
-	_logo = 0;
+#if !defined(DISABLE_FANCY_THEMES) && !defined(__PSP__)
 	if (g_gui.xmlEval()->getVar("Globals.ShowGlobalMenuLogo", 0) == 1 && g_gui.theme()->supportsImages()) {
 		_logo = new GUI::GraphicsWidget(this, "GlobalMenu.Logo");
 		_logo->setGfxFromTheme(GUI::ThemeEngine::kImageLogoSmall);
@@ -93,9 +92,9 @@ MainMenuDialog::MainMenuDialog(Engine *engine)
 	if (!g_system->hasFeature(OSystem::kFeatureNoQuit) && (!(ConfMan.getBool("gui_return_to_launcher_at_exit")) || !_engine->hasFeature(Engine::kSupportsReturnToLauncher)))
 		new GUI::ButtonWidget(this, "GlobalMenu.Quit", _("~Q~uit"), Common::U32String(), kQuitCmd);
 
-	_aboutDialog = new GUI::AboutDialog(true);
-	_loadDialog = new GUI::SaveLoadChooser(false);
-	_saveDialog = new GUI::SaveLoadChooser(true);
+	_aboutDialog = nullptr;
+	_loadDialog = nullptr;
+	_saveDialog = nullptr;
 }
 
 MainMenuDialog::~MainMenuDialog() {
@@ -121,6 +120,8 @@ void MainMenuDialog::handleCommand(GUI::CommandSender *sender, uint32 cmd, uint3
 		break;
 	}
 	case kAboutCmd:
+		if (!_aboutDialog)
+			_aboutDialog = new GUI::AboutDialog(true);
 		_aboutDialog->runModal();
 		break;
 	case kHelpCmd: {
@@ -155,6 +156,14 @@ void MainMenuDialog::handleCommand(GUI::CommandSender *sender, uint32 cmd, uint3
 	}
 }
 
+void MainMenuDialog::handleOtherEvent(const Common::Event &evt) {
+	if (evt.type == Common::EVENT_MAINMENU) {
+		close();
+		return;
+	}
+	GUI::Dialog::handleOtherEvent(evt);
+}
+
 void MainMenuDialog::reflowLayout() {
 	// Overlay size might have changed since the construction of the dialog.
 	// Update labels when it might be needed
@@ -165,7 +174,7 @@ void MainMenuDialog::reflowLayout() {
 	else
 		_returnToLauncherButton->setLabel(_returnToLauncherButton->cleanupHotkey(_c("~R~eturn to Launcher", "lowres")));
 
-#ifndef DISABLE_FANCY_THEMES
+#if !defined(DISABLE_FANCY_THEMES) && !defined(__PSP__)
 	if (g_gui.xmlEval()->getVar("Globals.ShowGlobalMenuLogo", 0) == 1 && g_gui.theme()->supportsImages()) {
 		if (!_logo)
 			_logo = new GUI::GraphicsWidget(this, "GlobalMenu.Logo");
@@ -215,15 +224,21 @@ void MainMenuDialog::save() {
 		return;
 	}
 
+	if (!_saveDialog)
+		_saveDialog = new GUI::SaveLoadChooser(true);
 	int slot = _saveDialog->runModalWithCurrentTarget();
-
+	Common::String result;
 	if (slot >= 0) {
-		Common::String result(_saveDialog->getResultString());
+		result = _saveDialog->getResultString();
 		if (result.empty()) {
 			// If the user was lazy and entered no save name, come up with a default name.
 			result = _saveDialog->createDefaultSaveDescription(slot);
 		}
+	}
+	delete _saveDialog;
+	_saveDialog = nullptr;
 
+	if (slot >= 0) {
 		Common::Error status = _engine->saveGameState(slot, result);
 		if (status.getCode() != Common::kNoError) {
 			Common::U32String failMessage = Common::U32String::format(_("Failed to save game (%s)! "
@@ -256,7 +271,11 @@ void MainMenuDialog::load() {
 		return;
 	}
 
+	if (!_loadDialog)
+		_loadDialog = new GUI::SaveLoadChooser(false);
 	int slot = _loadDialog->runModalWithCurrentTarget();
+	delete _loadDialog;
+	_loadDialog = nullptr;
 
 	_engine->setGameToLoadSlot(slot);
 

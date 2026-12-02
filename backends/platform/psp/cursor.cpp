@@ -140,17 +140,26 @@ void Cursor::copyFromArray(const byte *array) {
 		_buffer.allocate();
 	}
 
+	_buffer.clear();
+
+	const uint32 srcW = _buffer.getSourceWidth();
+	const uint32 srcH = _buffer.getSourceHeight();
+	if (!array || srcW == 0 || srcH == 0) {
+		setDirty();
+		return;
+	}
+
 	if (_blitFunc) {
 		_blitFunc(_buffer.getPixels(), array,
 		          _buffer.getWidthInBytes(), _buffer.getSourceWidthInBytes(),
-		          _buffer.getWidth(), _buffer.getHeight());
+		          srcW, srcH);
 	} else if (_buffer.hasPalette()) {
 		// Preserve the palette indices; do not color-convert them.
 		_buffer.copyFromArray(array, _buffer.getSourceWidthInBytes());
 	} else {
 		Graphics::crossBlit(_buffer.getPixels(), array,
 		                    _buffer.getWidthInBytes(), _buffer.getSourceWidthInBytes(),
-		                    _buffer.getWidth(), _buffer.getHeight(), _dstFormat, _srcFormat);
+		                    srcW, srcH, _dstFormat, _srcFormat);
 	}
 	setDirty();
 
