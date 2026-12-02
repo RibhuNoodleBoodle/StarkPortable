@@ -24,6 +24,9 @@
 #include "engines/stark/services/archiveloader.h"
 #include "engines/stark/model/animhandler.h"
 #include "engines/stark/gfx/texture.h"
+#ifdef __PSP__
+#include "engines/stark/gfx/pspguactor.h"
+#endif
 
 #include "math/aabb.h"
 
@@ -36,6 +39,9 @@ Model::Model() :
 }
 
 Model::~Model() {
+#ifdef __PSP__
+	Gfx::PspGuActorRenderer::onModelDestroyed(this);
+#endif
 	for (Common::Array<VertNode *>::iterator it = _vertices.begin(); it != _vertices.end(); ++it)
 		delete *it;
 

@@ -34,6 +34,11 @@
 #include "video/bink_decoder.h"
 #include "video/smk_decoder.h"
 
+#ifdef __PSP__
+#include "backends/platform/psp/psppixelformat.h"
+#include "graphics/surface.h"
+#endif
+
 namespace Stark {
 
 VisualSmacker::VisualSmacker(Gfx::Driver *gfx) :
@@ -45,11 +50,22 @@ VisualSmacker::VisualSmacker(Gfx::Driver *gfx) :
 		_position(0, 0),
 		_originalWidth(0),
 		_originalHeight(0),
-		_overridenFramerate(-1) {
+		_overridenFramerate(-1)
+#ifdef __PSP__
+		, _convertedSurface(nullptr)
+#endif
+		{
 	_surfaceRenderer = _gfx->createSurfaceRenderer();
 }
 
 VisualSmacker::~VisualSmacker() {
+#ifdef __PSP__
+	if (_convertedSurface) {
+		_convertedSurface->free();
+		delete _convertedSurface;
+		_convertedSurface = nullptr;
+	}
+#endif
 	delete _bitmap;
 	delete _decoder;
 	delete _surfaceRenderer;
@@ -107,6 +123,81 @@ void VisualSmacker::render(const Common::Point &position) {
 }
 
 void VisualSmacker::update() {
+#ifdef __PSP__
+	int catchUp = 0;
+	while (_decoder->needsUpdate() && !_decoder->endOfVideo() && catchUp < 4) {
+		_surface = _decoder->decodeNextFrame();
+		++catchUp;
+	}
+	if (catchUp == 0 || !_surface) {
+		return;
+	}
+
+	const byte *palette = _decoder->getPalette();
+	if (palette && _surface->format.bytesPerPixel == 1) {
+		bool hasTransparency = false;
+		for (int i = 0; i < 256; ++i) {
+			if (palette[i * 3] == 0 && palette[i * 3 + 1] == 255 && palette[i * 3 + 2] == 255) {
+				hasTransparency = true;
+				break;
+			}
+		}
+
+		const Graphics::PixelFormat targetFmt = PSPPixelFormat::convertToScummvmPixelFormat(
+		    hasTransparency ? PSPPixelFormat::Type_5551 : PSPPixelFormat::Type_5650);
+
+		uint16 clut[256];
+		if (hasTransparency) {
+			for (int i = 0; i < 256; ++i) {
+				const byte r = palette[i * 3];
+				const byte g = palette[i * 3 + 1];
+				const byte b = palette[i * 3 + 2];
+				if (r == 0 && g == 255 && b == 255) {
+					clut[i] = 0;
+				} else {
+					clut[i] = (uint16)(0x8000u | ((b >> 3) << 10) | ((g >> 3) << 5) | (r >> 3));
+				}
+			}
+		} else {
+			for (int i = 0; i < 256; ++i) {
+				const byte r = palette[i * 3];
+				const byte g = palette[i * 3 + 1];
+				const byte b = palette[i * 3 + 2];
+				clut[i] = (uint16)(((b >> 3) << 11) | ((g >> 2) << 5) | (r >> 3));
+			}
+		}
+
+		if (!_convertedSurface ||
+		    _convertedSurface->w != _surface->w ||
+		    _convertedSurface->h != _surface->h ||
+		    _convertedSurface->format != targetFmt) {
+			if (_convertedSurface) {
+				_convertedSurface->free();
+			} else {
+				_convertedSurface = new Graphics::Surface();
+			}
+			_convertedSurface->create(_surface->w, _surface->h, targetFmt);
+		}
+
+		for (int y = 0; y < _surface->h; ++y) {
+			const byte *srcRow = (const byte *)_surface->getBasePtr(0, y);
+			uint16 *dstRow = (uint16 *)_convertedSurface->getBasePtr(0, y);
+			for (int x = 0; x < _surface->w; ++x) {
+				dstRow[x] = clut[srcRow[x]];
+			}
+		}
+
+		_bitmap->update(_convertedSurface);
+	} else if (palette) {
+		// Fallback for unexpected non-8-bit paletted surfaces
+		Graphics::Surface convertedSurface;
+		convertedSurface.create(_surface->w, _surface->h, Gfx::Driver::getRGBAPixelFormat());
+		_bitmap->update(&convertedSurface);
+		convertedSurface.free();
+	} else {
+		_bitmap->update(_surface);
+	}
+#else
 	if (_decoder->needsUpdate()) {
 		_surface = _decoder->decodeNextFrame();
 		const byte *palette = _decoder->getPalette();
@@ -149,6 +240,7 @@ void VisualSmacker::update() {
 			_bitmap->update(_surface);
 		}
 	}
+#endif
 }
 
 bool VisualSmacker::isPointSolid(const Common::Point &point) const {

@@ -69,7 +69,7 @@ public:
 	uint32 getLastDrawnFrameSeq() const { return _lastDrawnFrameSeq; }
 
 	static const uint32 *getAlphaFadeClut();
-	static uint32 reclaimIdleAlphaMasks(uint32 currentFrameSeq, uint32 minBytes);
+	static uint32 reclaimIdleAlphaMasks(uint32 currentFrameSeq, uint32 minBytes, const PspGuBitmap *excluded);
 
 private:
 	void releaseTiles();

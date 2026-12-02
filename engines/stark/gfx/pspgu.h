@@ -68,7 +68,8 @@ uint32 pspGuGetLiveTextureBytes();
 uint32 pspGuGetPeakTextureBytes();
 uint32 pspGuGetLiveAuxBytes();
 uint32 pspGuGetPeakAuxBytes();
-void *pspGuAllocAlignedWithRetry(uint32 alignment, uint32 size);
+class PspGuBitmap;
+void *pspGuAllocAlignedWithRetry(uint32 alignment, uint32 size, const PspGuBitmap *excluded = nullptr);
 #ifdef STARK_PSP_DIAGNOSTICS
 void pspGuSetInjectAllocFail(bool enable);
 #endif
@@ -89,6 +90,7 @@ public:
 
 	void clearScreen() override;
 	void flipBuffer() override;
+	void finishOffscreenRender() override;
 
 	Texture *createTexture() override;
 	Bitmap *createBitmap(const Graphics::Surface *surface = nullptr, const byte *palette = nullptr) override;

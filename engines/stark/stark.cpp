@@ -58,6 +58,10 @@
 #include "gui/error.h"
 #include "gui/message.h"
 
+#ifdef STARK_PSP_TRANSITION_DIAGNOSTICS
+#include "backends/platform/psp/trace.h"
+#endif
+
 namespace Stark {
 
 StarkEngine::StarkEngine(OSystem *syst, const ADGameDescription *gameDesc) :
@@ -522,6 +526,12 @@ int StarkEngine::getSaveNameSlot(const char *target, const Common::String &saveN
 }
 
 void StarkEngine::pauseEngineIntern(bool pause) {
+#ifdef STARK_PSP_TRANSITION_DIAGNOSTICS
+	PspDebugTrace(false, "[STARK-PAUSE-ENTER] pause=%d locChange=%d inGame=%d\n",
+	              pause ? 1 : 0,
+	              (StarkResourceProvider && StarkResourceProvider->hasLocationChangeRequest()) ? 1 : 0,
+	              (StarkUserInterface && StarkUserInterface->isInGameScreen()) ? 1 : 0);
+#endif
 	Engine::pauseEngineIntern(pause);
 
 	// This function may be called when an error occurs before the engine is fully initialized
@@ -536,7 +546,8 @@ void StarkEngine::pauseEngineIntern(bool pause) {
 	}
 
 	// Grab a game screen thumbnail in case we need one when writing a save file
-	if (StarkUserInterface && StarkUserInterface->isInGameScreen()) {
+	if (StarkUserInterface && StarkUserInterface->isInGameScreen() &&
+	    (!pause || !StarkResourceProvider || !StarkResourceProvider->hasLocationChangeRequest())) {
 		if (pause) {
 			StarkUserInterface->saveGameScreenThumbnail();
 		} else {
@@ -544,11 +555,18 @@ void StarkEngine::pauseEngineIntern(bool pause) {
 		}
 	}
 
+	if (pause && StarkServices::instance().gfx) {
+		StarkGfx->finishOffscreenRender();
+	}
+
 	// The user may have moved the mouse or resized the window while the engine was paused
 	if (!pause && StarkUserInterface) {
 		onScreenChanged();
 		StarkUserInterface->handleMouseMove(_eventMan->getMousePos());
 	}
+#ifdef STARK_PSP_TRANSITION_DIAGNOSTICS
+	PspDebugTrace(false, "[STARK-PAUSE-EXIT] pause=%d\n", pause ? 1 : 0);
+#endif
 }
 
 void StarkEngine::onScreenChanged() const {

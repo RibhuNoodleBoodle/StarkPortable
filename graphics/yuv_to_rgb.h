@@ -99,6 +99,11 @@ public:
 	void convert420(Graphics::Surface *dst, LuminanceScale scale, const byte *ySrc, const byte *uSrc, const byte *vSrc, int yWidth, int yHeight, int yPitch, int uvPitch);
 
 	/**
+	 * Convert a YUV420 image to an RGB surface at half width and half height (2x2 box-averaged luma).
+	 */
+	void convert420Half(Graphics::Surface *dst, LuminanceScale scale, const byte *ySrc, const byte *uSrc, const byte *vSrc, int yWidth, int yHeight, int yPitch, int uvPitch);
+
+	/**
 	 * Convert a YUV420 image with Alpha component to an ARGB surface
 	 *
 	 * @param dst     the destination surface

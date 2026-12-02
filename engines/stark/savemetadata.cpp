@@ -124,8 +124,17 @@ void SaveMetadata::setSaveTime(const TimeDate &timeDate) {
 }
 
 void SaveMetadata::writeGameScreenThumbnail(Common::WriteStream *stream) {
-	assert(gameWindowThumbnail);
-	assert(gameWindowThumbnail->pitch * gameWindowThumbnail->h == kThumbnailSize);
+	if (!gameWindowThumbnail || !gameWindowThumbnail->getPixels() ||
+	    gameWindowThumbnail->pitch * gameWindowThumbnail->h != kThumbnailSize) {
+		static const byte zeros[512] = {};
+		uint32 remaining = kThumbnailSize;
+		while (remaining > 0) {
+			uint32 chunk = MIN<uint32>(remaining, sizeof(zeros));
+			stream->write(zeros, chunk);
+			remaining -= chunk;
+		}
+		return;
+	}
 
 	stream->write((const byte *)gameWindowThumbnail->getPixels(), kThumbnailSize);
 }

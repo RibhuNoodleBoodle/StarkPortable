@@ -99,6 +99,9 @@ private:
 	Gfx::SurfaceRenderer *_surfaceRenderer;
 	Gfx::Bitmap *_bitmap;
 	int32 _overridenFramerate;
+#ifdef __PSP__
+	Graphics::Surface *_convertedSurface;
+#endif
 };
 
 } // End of namespace Stark

@@ -356,7 +356,12 @@ void UserInterface::saveGameScreenThumbnail() {
 	}
 
 	_gameWindowThumbnail = _gameScreen->getGameWindow()->getScreenshot(kThumbnailWidth, kThumbnailHeight);
-	_gameWindowThumbnail->convertToInPlace(SaveMetadata::getPixelFormat());
+	if (_gameWindowThumbnail && _gameWindowThumbnail->getPixels()) {
+		_gameWindowThumbnail->convertToInPlace(SaveMetadata::getPixelFormat());
+	} else {
+		freeGameScreenThumbnail();
+	}
+	StarkGfx->finishOffscreenRender();
 }
 
 void UserInterface::freeGameScreenThumbnail() {

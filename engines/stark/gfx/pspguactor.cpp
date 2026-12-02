@@ -46,7 +46,7 @@ namespace Gfx {
 
 namespace {
 
-const uint32 kMaxBatchVertices = 65535;
+const uint32 kMaxBatchVertices = 4096;
 const uint32 kMaxBatchIndices = 49140; // multiple of 3 (16380 triangles)
 
 inline bool isVertRigid(const VertNode *v) {
@@ -61,60 +61,54 @@ inline const Math::Vector3d &getRigidVertPos(const VertNode *v) {
 	return (v->_boneWeight <= 0.0001f) ? v->_pos2 : v->_pos1;
 }
 
-} // namespace
+struct SharedModelBatches {
+	const Model *model;
+	Common::Array<PspGuActorRenderer::RigidBatch> rigidBatches;
+	Common::Array<PspGuActorRenderer::SeamBatch> seamBatches;
+	uint32 totalBytes;
+	uint32 lastDrawnFrameSeq;
+	bool bindAudited;
+};
 
-PspGuActorRenderer::PspGuActorRenderer(PspGuDriver *gfx) :
-		VisualActor(),
-		_gfx(gfx),
-		_rigidCpuScratch(nullptr),
-		_rigidCpuScratchCap(0),
-		_bindAudited(false),
-		_lastDrawnFrameSeq(0) {
+Common::Array<SharedModelBatches *> &getSharedModelBatchesRegistry() {
+	static Common::Array<SharedModelBatches *> s_registry;
+	return s_registry;
 }
 
-PspGuActorRenderer::~PspGuActorRenderer() {
-	PspGuDriver::ensureResourceSafeToModify(_lastDrawnFrameSeq);
-	clearBatches();
-	if (_rigidCpuScratch) {
-		pspGuTrackAuxBytes(-(int32)(_rigidCpuScratchCap * sizeof(SeamVertCpuLit)));
-		free(_rigidCpuScratch);
-		_rigidCpuScratch = nullptr;
-		_rigidCpuScratchCap = 0;
+uint32 freeSharedModelBatches(SharedModelBatches *entry) {
+	if (!entry) {
+		return 0;
 	}
+	PspGuDriver::ensureResourceSafeToModify(entry->lastDrawnFrameSeq);
+	uint32 freed = 0;
+	for (uint32 i = 0; i < entry->rigidBatches.size(); ++i) {
+		free(entry->rigidBatches[i].verts);
+		free(entry->rigidBatches[i].indices);
+		pspGuTrackAuxBytes(-(int32)entry->rigidBatches[i].allocBytes);
+		freed += entry->rigidBatches[i].allocBytes;
+	}
+	for (uint32 i = 0; i < entry->seamBatches.size(); ++i) {
+		free(entry->seamBatches[i].srcVerts);
+		free(entry->seamBatches[i].indices);
+		pspGuTrackAuxBytes(-(int32)entry->seamBatches[i].staticAllocBytes);
+		freed += entry->seamBatches[i].staticAllocBytes;
+	}
+	delete entry;
+	return freed;
 }
 
-void PspGuActorRenderer::clearBatches() {
-	for (uint32 i = 0; i < _rigidBatches.size(); ++i) {
-		free(_rigidBatches[i].verts);
-		free(_rigidBatches[i].indices);
-		pspGuTrackAuxBytes(-(int32)_rigidBatches[i].allocBytes);
-	}
-	_rigidBatches.clear();
+SharedModelBatches *buildSharedModelBatches(const Model *model) {
+	SharedModelBatches *entry = new SharedModelBatches();
+	entry->model = model;
+	entry->totalBytes = 0;
+	entry->lastDrawnFrameSeq = 0;
+	entry->bindAudited = false;
 
-	for (uint32 i = 0; i < _seamBatches.size(); ++i) {
-		free(_seamBatches[i].srcVerts);
-		free(_seamBatches[i].indices);
-		free(_seamBatches[i].dynHwVerts);
-		free(_seamBatches[i].dynCpuVerts);
-		pspGuTrackAuxBytes(-(int32)(_seamBatches[i].staticAllocBytes + _seamBatches[i].dynAllocBytes));
-	}
-	_seamBatches.clear();
-	_bindAudited = false;
-}
-
-void PspGuActorRenderer::buildBatches() {
-	PspGuDriver::ensureResourceSafeToModify(_lastDrawnFrameSeq);
-	clearBatches();
-
-	if (!_model) {
-		return;
-	}
-
-	const Common::Array<VertNode *> &srcVerts = _model->getVertices();
-	const Common::Array<Face *> &faces = _model->getFaces();
-	const Common::Array<Material *> &mats = _model->getMaterials();
+	const Common::Array<VertNode *> &srcVerts = model->getVertices();
+	const Common::Array<Face *> &faces = model->getFaces();
+	const Common::Array<Material *> &mats = model->getMaterials();
 	if (srcVerts.empty() || faces.empty()) {
-		return;
+		return entry;
 	}
 
 	uint32 rigidTriTotal = 0;
@@ -160,7 +154,7 @@ void PspGuActorRenderer::buildBatches() {
 		Common::Array<uint8> batchBones;
 		Common::HashMap<uint32, uint16> rigidRemap;
 
-		Common::Array<SeamVertex> seamVerts;
+		Common::Array<PspGuActorRenderer::SeamVertex> seamVerts;
 		Common::Array<uint16> seamIdx;
 		Common::HashMap<uint32, uint16> seamRemap;
 
@@ -214,7 +208,7 @@ void PspGuActorRenderer::buildBatches() {
 				pspGuWritebackCache64(vMem, vBytes);
 				pspGuWritebackCache64(iMem, iBytes);
 
-				RigidBatch rb;
+				PspGuActorRenderer::RigidBatch rb;
 				memset(&rb, 0, sizeof(rb));
 				rb.materialId = face->materialId;
 				rb.boneCount = bCount;
@@ -231,7 +225,8 @@ void PspGuActorRenderer::buildBatches() {
 				rb.indexCount = batchTriIdx.size();
 				rb.allocBytes = vBytes + iBytes;
 				pspGuTrackAuxBytes((int32)rb.allocBytes);
-				_rigidBatches.push_back(rb);
+				entry->totalBytes += rb.allocBytes;
+				entry->rigidBatches.push_back(rb);
 			}
 
 			batchVertSrc.clear();
@@ -247,35 +242,29 @@ void PspGuActorRenderer::buildBatches() {
 				seamRemap.clear();
 				return;
 			}
-			const uint32 sBytes = seamVerts.size() * sizeof(SeamVertex);
+			const uint32 sBytes = seamVerts.size() * sizeof(PspGuActorRenderer::SeamVertex);
 			const uint32 iBytes = seamIdx.size() * sizeof(uint16);
-			const uint32 hwBytes = seamVerts.size() * sizeof(SeamVertHW);
-			const uint32 cpuBytes = seamVerts.size() * sizeof(SeamVertCpuLit);
 
-			SeamVertex *sMem = static_cast<SeamVertex *>(pspGuAllocAlignedWithRetry(64, sBytes));
+			PspGuActorRenderer::SeamVertex *sMem = static_cast<PspGuActorRenderer::SeamVertex *>(pspGuAllocAlignedWithRetry(64, sBytes));
 			uint16 *iMem = static_cast<uint16 *>(pspGuAllocAlignedWithRetry(64, iBytes));
-			SeamVertHW *hwMem = static_cast<SeamVertHW *>(pspGuAllocAlignedWithRetry(64, hwBytes));
-			SeamVertCpuLit *cpuMem = static_cast<SeamVertCpuLit *>(pspGuAllocAlignedWithRetry(64, cpuBytes));
-			if (!sMem || !iMem || !hwMem || !cpuMem) {
-				free(sMem); free(iMem); free(hwMem); free(cpuMem);
+			if (!sMem || !iMem) {
+				free(sMem); free(iMem);
 				warning("PspGuActorRenderer: OOM allocating seam batch");
 			} else {
 				memcpy(sMem, seamVerts.begin(), sBytes);
 				memcpy(iMem, seamIdx.begin(), iBytes);
 				pspGuWritebackCache64(iMem, iBytes);
 
-				SeamBatch sb;
+				PspGuActorRenderer::SeamBatch sb;
 				sb.materialId = face->materialId;
 				sb.srcVerts = sMem;
 				sb.indices = iMem;
-				sb.dynHwVerts = hwMem;
-				sb.dynCpuVerts = cpuMem;
 				sb.vertexCount = seamVerts.size();
 				sb.indexCount = seamIdx.size();
 				sb.staticAllocBytes = sBytes + iBytes;
-				sb.dynAllocBytes = hwBytes + cpuBytes;
-				pspGuTrackAuxBytes((int32)(sb.staticAllocBytes + sb.dynAllocBytes));
-				_seamBatches.push_back(sb);
+				pspGuTrackAuxBytes((int32)sb.staticAllocBytes);
+				entry->totalBytes += sb.staticAllocBytes;
+				entry->seamBatches.push_back(sb);
 			}
 			seamVerts.clear();
 			seamIdx.clear();
@@ -368,7 +357,7 @@ void PspGuActorRenderer::buildBatches() {
 						dstIdx = (uint16)seamVerts.size();
 						seamRemap[srcIdx] = dstIdx;
 						const VertNode *vn = srcVerts[srcIdx];
-						SeamVertex sv;
+						PspGuActorRenderer::SeamVertex sv;
 						sv.pos1[0] = vn->_pos1.x(); sv.pos1[1] = vn->_pos1.y(); sv.pos1[2] = vn->_pos1.z();
 						sv.pos2[0] = vn->_pos2.x(); sv.pos2[1] = vn->_pos2.y(); sv.pos2[2] = vn->_pos2.z();
 						sv.normal[0] = vn->_normal.x(); sv.normal[1] = vn->_normal.y(); sv.normal[2] = vn->_normal.z();
@@ -389,95 +378,143 @@ void PspGuActorRenderer::buildBatches() {
 	}
 
 	debug("[STARK-PSP-STEP04] actor batches built: bones=%u faces=%u rigidTris=%u(batches=%u) seamTris=%u(batches=%u)",
-	      _model->getBones().size(), faces.size(),
-	      rigidTriTotal, _rigidBatches.size(),
-	      seamTriTotal, _seamBatches.size());
+	      model->getBones().size(), faces.size(),
+	      rigidTriTotal, entry->rigidBatches.size(),
+	      seamTriTotal, entry->seamBatches.size());
+	return entry;
 }
 
-void PspGuActorRenderer::evaluateBindAuditAndSeamSkin(const Common::Array<Math::Matrix4> &boneMats, bool canHwLights) {
-	const Common::Array<BoneNode *> &bones = _model->getBones();
-
-	if (!_bindAudited) {
-		float worstPosErr = 0.0f;
-		float worstNormErr = 0.0f;
-		for (uint32 bi = 0; bi < _seamBatches.size(); ++bi) {
-			const SeamBatch &sb = _seamBatches[bi];
-			for (uint32 vi = 0; vi < sb.vertexCount; ++vi) {
-				const SeamVertex &sv = sb.srcVerts[vi];
-				if (sv.bone1 >= bones.size() || sv.bone2 >= bones.size()) {
-					continue;
-				}
-				Math::Vector3d p1(sv.pos1[0], sv.pos1[1], sv.pos1[2]);
-				Math::Vector3d p2(sv.pos2[0], sv.pos2[1], sv.pos2[2]);
-				bones[sv.bone1]->_animRot.transform(p1);
-				p1 += bones[sv.bone1]->_animPos;
-				bones[sv.bone2]->_animRot.transform(p2);
-				p2 += bones[sv.bone2]->_animPos;
-				const float pe = (p1 - p2).getMagnitude();
-				if (pe > worstPosErr) worstPosErr = pe;
-
-				Math::Vector3d n(sv.normal[0], sv.normal[1], sv.normal[2]);
-				Math::Vector3d n1 = n;
-				Math::Vector3d n2 = n;
-				bones[sv.bone1]->_animRot.transform(n1);
-				bones[sv.bone2]->_animRot.transform(n2);
-				const float ne = (n1 - n2).getMagnitude();
-				if (ne > worstNormErr) worstNormErr = ne;
-			}
-		}
-		_bindAudited = true;
-		if (!_seamBatches.empty()) {
-			debug("[STARK-PSP-STEP04] actor bind audit: seamMode=cpuDualPose reason=dualBoneLocalPosAndSharedNormal worstPosErr=%.4f worstNormErr=%.4f",
-			      worstPosErr, worstNormErr);
+SharedModelBatches *getOrBuildSharedBatches(const Model *model) {
+	Common::Array<SharedModelBatches *> &reg = getSharedModelBatchesRegistry();
+	for (uint32 i = 0; i < reg.size(); ++i) {
+		if (reg[i]->model == model) {
+			return reg[i];
 		}
 	}
+	SharedModelBatches *entry = buildSharedModelBatches(model);
+	reg.push_back(entry);
+	return entry;
+}
 
-	if (!canHwLights) {
-		// Evaluated later inside light-enabled CPU loop when lighting per-batch material color
+void runBindEquivalenceAudit(SharedModelBatches *shared, const Common::Array<BoneNode *> &bones) {
+	if (!shared || shared->bindAudited) {
 		return;
 	}
-
-	for (uint32 bi = 0; bi < _seamBatches.size(); ++bi) {
-		const SeamBatch &sb = _seamBatches[bi];
+	float worstPosErr = 0.0f;
+	float worstNormErr = 0.0f;
+	for (uint32 bi = 0; bi < shared->seamBatches.size(); ++bi) {
+		const PspGuActorRenderer::SeamBatch &sb = shared->seamBatches[bi];
 		for (uint32 vi = 0; vi < sb.vertexCount; ++vi) {
-			const SeamVertex &sv = sb.srcVerts[vi];
-			const BoneNode *bn1 = bones[sv.bone1];
-			const BoneNode *bn2 = bones[sv.bone2];
-
+			const PspGuActorRenderer::SeamVertex &sv = sb.srcVerts[vi];
+			if (sv.bone1 >= bones.size() || sv.bone2 >= bones.size()) {
+				continue;
+			}
 			Math::Vector3d p1(sv.pos1[0], sv.pos1[1], sv.pos1[2]);
 			Math::Vector3d p2(sv.pos2[0], sv.pos2[1], sv.pos2[2]);
-			bn1->_animRot.transform(p1);
-			p1 += bn1->_animPos;
-			bn2->_animRot.transform(p2);
-			p2 += bn2->_animPos;
-			const Math::Vector3d mp = Math::Vector3d::interpolate(p2, p1, sv.weight);
+			bones[sv.bone1]->_animRot.transform(p1);
+			p1 += bones[sv.bone1]->_animPos;
+			bones[sv.bone2]->_animRot.transform(p2);
+			p2 += bones[sv.bone2]->_animPos;
+			const float pe = (p1 - p2).getMagnitude();
+			if (pe > worstPosErr) worstPosErr = pe;
 
-			const Math::Vector3d rawN(sv.normal[0], sv.normal[1], sv.normal[2]);
-			Math::Vector3d n1 = rawN;
-			Math::Vector3d n2 = rawN;
-			bn1->_animRot.transform(n1);
-			bn2->_animRot.transform(n2);
-			const Math::Vector3d mn = Math::Vector3d::interpolate(n2, n1, sv.weight).getNormalized();
-
-			SeamVertHW &dv = sb.dynHwVerts[vi];
-			dv.u = sv.u;
-			dv.v = sv.v;
-			dv.nx = mn.x(); dv.ny = mn.y(); dv.nz = mn.z();
-			dv.x = mp.x();  dv.y = mp.y();  dv.z = mp.z();
+			Math::Vector3d n(sv.normal[0], sv.normal[1], sv.normal[2]);
+			Math::Vector3d n1 = n;
+			Math::Vector3d n2 = n;
+			bones[sv.bone1]->_animRot.transform(n1);
+			bones[sv.bone2]->_animRot.transform(n2);
+			const float ne = (n1 - n2).getMagnitude();
+			if (ne > worstNormErr) worstNormErr = ne;
 		}
-		pspGuWritebackCache64(sb.dynHwVerts, sb.vertexCount * sizeof(SeamVertHW));
 	}
-	(void)boneMats;
+	shared->bindAudited = true;
+	if (!shared->seamBatches.empty()) {
+		debug("[STARK-PSP-STEP04] actor bind audit: seamMode=cpuDualPose reason=dualBoneLocalPosAndSharedNormal worstPosErr=%.4f worstNormErr=%.4f",
+		      worstPosErr, worstNormErr);
+	}
+}
+
+inline void evaluateSeamPose(const PspGuActorRenderer::SeamVertex &sv,
+                             const Common::Array<BoneNode *> &bones,
+                             Math::Vector3d &outPos, Math::Vector3d &outNorm) {
+	const BoneNode *bn1 = bones[sv.bone1];
+	const BoneNode *bn2 = bones[sv.bone2];
+
+	Math::Vector3d p1(sv.pos1[0], sv.pos1[1], sv.pos1[2]);
+	Math::Vector3d p2(sv.pos2[0], sv.pos2[1], sv.pos2[2]);
+	bn1->_animRot.transform(p1);
+	p1 += bn1->_animPos;
+	bn2->_animRot.transform(p2);
+	p2 += bn2->_animPos;
+	outPos = Math::Vector3d::interpolate(p2, p1, sv.weight);
+
+	const Math::Vector3d rawN(sv.normal[0], sv.normal[1], sv.normal[2]);
+	Math::Vector3d n1 = rawN;
+	Math::Vector3d n2 = rawN;
+	bn1->_animRot.transform(n1);
+	bn2->_animRot.transform(n2);
+	outNorm = Math::Vector3d::interpolate(n2, n1, sv.weight).getNormalized();
+}
+
+} // namespace
+
+PspGuActorRenderer::PspGuActorRenderer(PspGuDriver *gfx) :
+		VisualActor(),
+		_gfx(gfx),
+		_lastDrawnFrameSeq(0) {
+}
+
+PspGuActorRenderer::~PspGuActorRenderer() {
+}
+
+void PspGuActorRenderer::onModelDestroyed(const Model *model) {
+	if (!model) {
+		return;
+	}
+	Common::Array<SharedModelBatches *> &reg = getSharedModelBatchesRegistry();
+	for (uint32 i = 0; i < reg.size(); ++i) {
+		if (reg[i]->model == model) {
+			SharedModelBatches *entry = reg[i];
+			reg.remove_at(i);
+			freeSharedModelBatches(entry);
+			break;
+		}
+	}
+}
+
+uint32 PspGuActorRenderer::reclaimIdleModelBatches(uint32 currentFrameSeq, uint32 minBytes) {
+	Common::Array<SharedModelBatches *> &reg = getSharedModelBatchesRegistry();
+	uint32 reclaimed = 0;
+	for (uint32 i = 0; i < reg.size();) {
+		SharedModelBatches *entry = reg[i];
+		if (!entry || entry->lastDrawnFrameSeq == 0 || entry->lastDrawnFrameSeq + 2 < currentFrameSeq) {
+			reg.remove_at(i);
+			reclaimed += freeSharedModelBatches(entry);
+			if (minBytes > 0 && reclaimed >= minBytes) {
+				break;
+			}
+		} else {
+			++i;
+		}
+	}
+	return reclaimed;
+}
+
+void PspGuActorRenderer::clearAllSharedBatches() {
+	Common::Array<SharedModelBatches *> &reg = getSharedModelBatchesRegistry();
+	for (uint32 i = 0; i < reg.size(); ++i) {
+		freeSharedModelBatches(reg[i]);
+	}
+	reg.clear();
 }
 
 void PspGuActorRenderer::render(const Math::Vector3d &position, float direction, const Common::Array<Gfx::LightEntry *> &lights) {
 	if (!_gfx || !_model || !_animHandler) {
 		return;
 	}
-	if (_modelIsDirty) {
-		buildBatches();
-		_modelIsDirty = false;
-	}
+
+	SharedModelBatches *shared = getOrBuildSharedBatches(_model);
+	_modelIsDirty = false;
 
 	_animHandler->animate(_time);
 	_model->updateBoundingBox();
@@ -485,8 +522,10 @@ void PspGuActorRenderer::render(const Math::Vector3d &position, float direction,
 	if (!_gfx->ensureFrameBegun()) {
 		return;
 	}
-
-	PspGuDriver::ensureResourceSafeToModify(_lastDrawnFrameSeq);
+	PspGuSession *session = _gfx->getSession();
+	if (!session) {
+		return;
+	}
 
 	const Common::Array<BoneNode *> &bones = _model->getBones();
 	Common::Array<Math::Matrix4> boneMats;
@@ -498,7 +537,7 @@ void PspGuActorRenderer::render(const Math::Vector3d &position, float direction,
 	}
 
 	const bool hwLights = pspGuCanUseHardwareLights(lights);
-	evaluateBindAuditAndSeamSkin(boneMats, hwLights);
+	runBindEquivalenceAudit(shared, bones);
 
 	_gfx->set3DMode();
 
@@ -537,13 +576,14 @@ void PspGuActorRenderer::render(const Math::Vector3d &position, float direction,
 	};
 
 	// 1. Static hardware-skinned rigid batches (1-bone direct model*bone, or 2..8-bone sceGuBoneMatrix)
-	for (uint32 bi = 0; bi < _rigidBatches.size(); ++bi) {
-		const RigidBatch &rb = _rigidBatches[bi];
-		const uint32 prevSegs = _gfx->getSession() ? _gfx->getSession()->getStats().sceneSegments : 0;
-		if (!_gfx->ensureSubmissionCapacity(512u, 0u, true)) {
+	for (uint32 bi = 0; bi < shared->rigidBatches.size(); ++bi) {
+		const RigidBatch &rb = shared->rigidBatches[bi];
+		const uint32 vBytes = hwLights ? 0u : (rb.vertexCount * sizeof(SeamVertCpuLit));
+		const uint32 prevSegs = session->getStats().sceneSegments;
+		if (!_gfx->ensureSubmissionCapacity(512u, vBytes, true)) {
 			break;
 		}
-		if (_gfx->getSession() && _gfx->getSession()->getStats().sceneSegments != prevSegs) {
+		if (session->getStats().sceneSegments != prevSegs) {
 			pspGuLoadMatrix4(GU_PROJECTION, projection);
 			pspGuLoadMatrix4(GU_VIEW, view);
 		}
@@ -565,20 +605,8 @@ void PspGuActorRenderer::render(const Math::Vector3d &position, float direction,
 			sceGumDrawArray(GU_TRIANGLES, rb.vtype, (int)rb.indexCount, rb.indices, rb.verts);
 			_gfx->recordDrawCall();
 		} else {
-			if (_rigidCpuScratchCap < rb.vertexCount) {
-				if (_rigidCpuScratch) {
-					pspGuTrackAuxBytes(-(int32)(_rigidCpuScratchCap * sizeof(SeamVertCpuLit)));
-					free(_rigidCpuScratch);
-				}
-				_rigidCpuScratchCap = rb.vertexCount;
-				_rigidCpuScratch = static_cast<SeamVertCpuLit *>(memalign(64, _rigidCpuScratchCap * sizeof(SeamVertCpuLit)));
-				if (_rigidCpuScratch) {
-					pspGuTrackAuxBytes((int32)(_rigidCpuScratchCap * sizeof(SeamVertCpuLit)));
-				} else {
-					_rigidCpuScratchCap = 0;
-				}
-			}
-			if (_rigidCpuScratch) {
+			SeamVertCpuLit *cpuVerts = static_cast<SeamVertCpuLit *>(session->allocVertices(vBytes, 16));
+			if (cpuVerts) {
 				pspGuLoadMatrix4(GU_MODEL, model);
 				const uint32 wf = (rb.boneCount > 1) ? rb.boneCount : 0;
 				for (uint32 vi = 0; vi < rb.vertexCount; ++vi) {
@@ -598,31 +626,32 @@ void PspGuActorRenderer::render(const Math::Vector3d &position, float direction,
 					mp += bn->_animPos;
 					bn->_animRot.transform(mn);
 
-					SeamVertCpuLit &dv = _rigidCpuScratch[vi];
+					SeamVertCpuLit &dv = cpuVerts[vi];
 					dv.u = sv[wf + 0];
 					dv.v = sv[wf + 1];
 					dv.x = mp.x(); dv.y = mp.y(); dv.z = mp.z();
 					dv.color = pspGuEvaluateLightsCpu(modelView, normalRot, mp, mn, baseRgb, lights);
 				}
-				pspGuWritebackCache64(_rigidCpuScratch, rb.vertexCount * sizeof(SeamVertCpuLit));
+				session->flushDataRange(cpuVerts, vBytes);
 				sceGumDrawArray(GU_TRIANGLES,
 				                GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
-				                (int)rb.indexCount, rb.indices, _rigidCpuScratch);
+				                (int)rb.indexCount, rb.indices, cpuVerts);
 				_gfx->recordDrawCall();
 			}
 		}
 	}
 
-	// 2. Blended 2-bone seam batches (already in model space, transformed & rasterized on GE)
-	if (!_seamBatches.empty()) {
+	// 2. Blended 2-bone seam batches streamed per frame via the GE vertex arena
+	if (!shared->seamBatches.empty()) {
 		pspGuLoadMatrix4(GU_MODEL, model);
-		for (uint32 bi = 0; bi < _seamBatches.size(); ++bi) {
-			const SeamBatch &sb = _seamBatches[bi];
-			const uint32 prevSegs = _gfx->getSession() ? _gfx->getSession()->getStats().sceneSegments : 0;
-			if (!_gfx->ensureSubmissionCapacity(512u, 0u, true)) {
+		for (uint32 bi = 0; bi < shared->seamBatches.size(); ++bi) {
+			const SeamBatch &sb = shared->seamBatches[bi];
+			const uint32 vBytes = sb.vertexCount * (hwLights ? sizeof(SeamVertHW) : sizeof(SeamVertCpuLit));
+			const uint32 prevSegs = session->getStats().sceneSegments;
+			if (!_gfx->ensureSubmissionCapacity(512u, vBytes, true)) {
 				break;
 			}
-			if (_gfx->getSession() && _gfx->getSession()->getStats().sceneSegments != prevSegs) {
+			if (session->getStats().sceneSegments != prevSegs) {
 				pspGuLoadMatrix4(GU_PROJECTION, projection);
 				pspGuLoadMatrix4(GU_VIEW, view);
 				pspGuLoadMatrix4(GU_MODEL, model);
@@ -631,41 +660,42 @@ void PspGuActorRenderer::render(const Math::Vector3d &position, float direction,
 			bindMaterialAndLights(sb.materialId, baseRgb);
 
 			if (hwLights) {
-				sceGumDrawArray(GU_TRIANGLES,
-				                GU_TEXTURE_32BITF | GU_NORMAL_32BITF | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
-				                (int)sb.indexCount, sb.indices, sb.dynHwVerts);
-				_gfx->recordDrawCall();
-			} else {
-				for (uint32 vi = 0; vi < sb.vertexCount; ++vi) {
-					const SeamVertex &sv = sb.srcVerts[vi];
-					const BoneNode *bn1 = bones[sv.bone1];
-					const BoneNode *bn2 = bones[sv.bone2];
-
-					Math::Vector3d p1(sv.pos1[0], sv.pos1[1], sv.pos1[2]);
-					Math::Vector3d p2(sv.pos2[0], sv.pos2[1], sv.pos2[2]);
-					bn1->_animRot.transform(p1);
-					p1 += bn1->_animPos;
-					bn2->_animRot.transform(p2);
-					p2 += bn2->_animPos;
-					const Math::Vector3d mp = Math::Vector3d::interpolate(p2, p1, sv.weight);
-
-					const Math::Vector3d rawN(sv.normal[0], sv.normal[1], sv.normal[2]);
-					Math::Vector3d n1 = rawN;
-					Math::Vector3d n2 = rawN;
-					bn1->_animRot.transform(n1);
-					bn2->_animRot.transform(n2);
-					const Math::Vector3d mn = Math::Vector3d::interpolate(n2, n1, sv.weight).getNormalized();
-
-					SeamVertCpuLit &dv = sb.dynCpuVerts[vi];
-					dv.u = sv.u; dv.v = sv.v;
-					dv.x = mp.x(); dv.y = mp.y(); dv.z = mp.z();
-					dv.color = pspGuEvaluateLightsCpu(modelView, normalRot, mp, mn, baseRgb, lights);
+				SeamVertHW *hwVerts = static_cast<SeamVertHW *>(session->allocVertices(vBytes, 16));
+				if (hwVerts) {
+					for (uint32 vi = 0; vi < sb.vertexCount; ++vi) {
+						const SeamVertex &sv = sb.srcVerts[vi];
+						Math::Vector3d mp, mn;
+						evaluateSeamPose(sv, bones, mp, mn);
+						SeamVertHW &dv = hwVerts[vi];
+						dv.u = sv.u;
+						dv.v = sv.v;
+						dv.nx = mn.x(); dv.ny = mn.y(); dv.nz = mn.z();
+						dv.x = mp.x();  dv.y = mp.y();  dv.z = mp.z();
+					}
+					session->flushDataRange(hwVerts, vBytes);
+					sceGumDrawArray(GU_TRIANGLES,
+					                GU_TEXTURE_32BITF | GU_NORMAL_32BITF | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
+					                (int)sb.indexCount, sb.indices, hwVerts);
+					_gfx->recordDrawCall();
 				}
-				pspGuWritebackCache64(sb.dynCpuVerts, sb.vertexCount * sizeof(SeamVertCpuLit));
-				sceGumDrawArray(GU_TRIANGLES,
-				                GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
-				                (int)sb.indexCount, sb.indices, sb.dynCpuVerts);
-				_gfx->recordDrawCall();
+			} else {
+				SeamVertCpuLit *cpuVerts = static_cast<SeamVertCpuLit *>(session->allocVertices(vBytes, 16));
+				if (cpuVerts) {
+					for (uint32 vi = 0; vi < sb.vertexCount; ++vi) {
+						const SeamVertex &sv = sb.srcVerts[vi];
+						Math::Vector3d mp, mn;
+						evaluateSeamPose(sv, bones, mp, mn);
+						SeamVertCpuLit &dv = cpuVerts[vi];
+						dv.u = sv.u; dv.v = sv.v;
+						dv.x = mp.x(); dv.y = mp.y(); dv.z = mp.z();
+						dv.color = pspGuEvaluateLightsCpu(modelView, normalRot, mp, mn, baseRgb, lights);
+					}
+					session->flushDataRange(cpuVerts, vBytes);
+					sceGumDrawArray(GU_TRIANGLES,
+					                GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
+					                (int)sb.indexCount, sb.indices, cpuVerts);
+					_gfx->recordDrawCall();
+				}
 			}
 		}
 	}
@@ -676,10 +706,11 @@ void PspGuActorRenderer::render(const Math::Vector3d &position, float direction,
 	if (_castsShadow &&
 	    StarkScene->shouldRenderShadows() &&
 	    StarkSettings->getBoolSetting(Settings::kShadow)) {
-		renderShadowPass(projection, view, model, position, lights, bones);
+		renderShadowPass(projection, view, model, position, lights, bones, shared->rigidBatches, shared->seamBatches);
 	}
 
 	_lastDrawnFrameSeq = _gfx->getFrameSeq();
+	shared->lastDrawnFrameSeq = _lastDrawnFrameSeq;
 }
 
 Math::Vector3d PspGuActorRenderer::computeShadowLightDirection(const Common::Array<Gfx::LightEntry *> &lights,
@@ -831,9 +862,11 @@ void projectAndDrawShadowBatch(PspGuDriver *gfx, PspGuSession *session,
 void PspGuActorRenderer::renderShadowPass(const Math::Matrix4 &projection, const Math::Matrix4 &view,
                                           const Math::Matrix4 &model, const Math::Vector3d &position,
                                           const Common::Array<Gfx::LightEntry *> &lights,
-                                          const Common::Array<BoneNode *> &bones) const {
+                                          const Common::Array<BoneNode *> &bones,
+                                          const Common::Array<RigidBatch> &rigidBatches,
+                                          const Common::Array<SeamBatch> &seamBatches) const {
 	PspGuSession *session = _gfx->getSession();
-	if (!session || (_rigidBatches.empty() && _seamBatches.empty())) {
+	if (!session || (rigidBatches.empty() && seamBatches.empty())) {
 		return;
 	}
 
@@ -844,8 +877,8 @@ void PspGuActorRenderer::renderShadowPass(const Math::Matrix4 &projection, const
 
 	applyShadowPassState(projection, view, model);
 
-	for (uint32 bi = 0; bi < _rigidBatches.size(); ++bi) {
-		const RigidBatch &rb = _rigidBatches[bi];
+	for (uint32 bi = 0; bi < rigidBatches.size(); ++bi) {
+		const RigidBatch &rb = rigidBatches[bi];
 		const uint32 wf = (rb.boneCount > 1) ? rb.boneCount : 0;
 		projectAndDrawShadowBatch(_gfx, session, projection, view, model, lightDir, safeDirY,
 		                          rb.vertexCount, rb.indexCount, rb.indices,
@@ -866,8 +899,8 @@ void PspGuActorRenderer::renderShadowPass(const Math::Matrix4 &projection, const
 		});
 	}
 
-	for (uint32 bi = 0; bi < _seamBatches.size(); ++bi) {
-		const SeamBatch &sb = _seamBatches[bi];
+	for (uint32 bi = 0; bi < seamBatches.size(); ++bi) {
+		const SeamBatch &sb = seamBatches[bi];
 		projectAndDrawShadowBatch(_gfx, session, projection, view, model, lightDir, safeDirY,
 		                          sb.vertexCount, sb.indexCount, sb.indices,
 		                          [&](uint32 vi) -> Math::Vector3d {

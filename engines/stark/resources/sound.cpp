@@ -43,15 +43,31 @@ static Common::SeekableReadStream *cacheSmallSoundStream(Common::SeekableReadStr
 		return nullptr;
 	}
 	const int64 size = stream->size();
-	if (size > 0 && size <= 384 * 1024) {
-		Common::SeekableReadStream *memStream = stream->readStream((uint32)size);
-		if (memStream) {
-			delete stream;
-			return memStream;
-		}
-		stream->seek(0);
+	if (size <= 0 || size > 384 * 1024) {
+		return stream;
 	}
-	return stream;
+
+	const uint32 bytes = static_cast<uint32>(size);
+	byte *data = static_cast<byte *>(malloc(bytes));
+	if (!data) {
+		return stream;
+	}
+	if (stream->read(data, bytes) == bytes && !stream->err()) {
+		Common::SeekableReadStream *cached = new Common::MemoryReadStream(data, bytes, DisposeAfterUse::YES);
+		if (cached) {
+			delete stream;
+			return cached;
+		}
+	}
+
+	free(data);
+	stream->clearErr();
+	if (stream->seek(0) && stream->pos() == 0 && !stream->err()) {
+		return stream;
+	}
+
+	delete stream;
+	return nullptr;
 }
 #endif
 
@@ -89,10 +105,10 @@ Audio::RewindableAudioStream *Sound::makeAudioStream() {
 		stream = StarkArchiveLoader->getFile(_filename, _archiveName);
 	}
 
-	if (stream) {
 #if defined(__PSP__)
-		stream = cacheSmallSoundStream(stream);
+	stream = cacheSmallSoundStream(stream);
 #endif
+	if (stream) {
 		audioStream = Formats::makeISSStream(stream, DisposeAfterUse::YES);
 	}
 
@@ -106,11 +122,11 @@ Audio::RewindableAudioStream *Sound::makeAudioStream() {
 		}
 
 		stream = StarkArchiveLoader->getExternalFile(filename, _archiveName);
+#if defined(USE_VORBIS) && defined(__PSP__)
+		stream = cacheSmallSoundStream(stream);
+#endif
 		if (stream) {
 #ifdef USE_VORBIS
-#if defined(__PSP__)
-			stream = cacheSmallSoundStream(stream);
-#endif
 			audioStream = Audio::makeVorbisStream(stream, DisposeAfterUse::YES);
 #else
 			warning("Cannot decode sound '%s', Vorbis support is not compiled in", filename.toString().c_str());

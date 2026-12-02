@@ -61,6 +61,7 @@ public:
 
 	virtual void clearScreen() = 0;
 	virtual void flipBuffer() = 0;
+	virtual void finishOffscreenRender() {}
 
 	/**
 	 * Create a new texture for 3D

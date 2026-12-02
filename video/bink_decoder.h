@@ -31,7 +31,7 @@
 #define VIDEO_BINK_DECODER_H
 
 #include "common/array.h"
-#include "common/bitstream.h"
+#include "common/endian.h"
 #include "common/rational.h"
 
 #include "video/video_decoder.h"
@@ -45,8 +45,6 @@ class QueuingAudioStream;
 
 namespace Common {
 class SeekableReadStream;
-template <class BITSTREAM>
-class Huffman;
 }
 
 namespace Math {
@@ -75,6 +73,12 @@ public:
 	void close() override;
 
 	Common::Rational getFrameRate();
+	/** Whether the loaded video carries an alpha plane. */
+	bool hasAlpha() const;
+	/** Output 2x2-downsampled frames (half width/height) when no alpha plane is present. */
+	void setHalfResolutionOutput(bool enable);
+	/** Decode up to maxFrames due frames, deferring RGB conversion until the final frame. */
+	const Graphics::Surface *decodeNextFrameCatchUp(uint maxFrames = 2);
 
 protected:
 	void readNextPacket() override;
@@ -84,6 +88,111 @@ protected:
 	uint32 findKeyFrame(uint32 frame) const;
 
 private:
+	/** Fast inline 32-bit-padded LSB memory bit reader (zero virtual calls per bit). */
+	class BinkBitReader {
+	public:
+		BinkBitReader(const byte *data, uint32 byteSize) :
+				_data(data),
+				_validBytes(byteSize & ~3u),
+				_bytePos(0),
+				_bitBuf(0),
+				_bitsLeft(0),
+				_bitPos(0),
+				_bitSize((byteSize & ~3u) * 8u) {
+		}
+
+		FORCEINLINE void ensure16() {
+			if (_bitsLeft <= 16) {
+				const uint32 w = (_bytePos < _validBytes) ? READ_LE_UINT16(_data + _bytePos) : 0u;
+				_bytePos += 2;
+				_bitBuf |= w << _bitsLeft;
+				_bitsLeft += 16;
+			}
+		}
+
+		FORCEINLINE uint getBit() {
+			if (_bitsLeft == 0) {
+				const uint32 w = (_bytePos < _validBytes) ? READ_LE_UINT16(_data + _bytePos) : 0u;
+				_bytePos += 2;
+				_bitBuf = w;
+				_bitsLeft = 16;
+			}
+			const uint b = _bitBuf & 1u;
+			_bitBuf >>= 1;
+			--_bitsLeft;
+			++_bitPos;
+			return b;
+		}
+
+		template<int n>
+		FORCEINLINE uint32 getBits() {
+			static_assert(n >= 0 && n <= 32, "BinkBitReader::getBits<n> out of range");
+			if (n == 0)
+				return 0;
+			if (n > 16)
+				return getBits((uint32)n);
+			ensure16();
+			const uint32 v = _bitBuf & ((1u << n) - 1u);
+			_bitBuf >>= n;
+			_bitsLeft -= n;
+			_bitPos += n;
+			return v;
+		}
+
+		FORCEINLINE uint32 getBits(uint32 n) {
+			if (n == 0)
+				return 0;
+			if (n <= 16) {
+				ensure16();
+				const uint32 v = _bitBuf & ((1u << n) - 1u);
+				_bitBuf >>= n;
+				_bitsLeft -= (int)n;
+				_bitPos += n;
+				return v;
+			}
+			const uint32 lo = getBits<16>();
+			const uint32 rem = (n <= 32) ? (n - 16) : 16;
+			ensure16();
+			const uint32 hi = _bitBuf & ((1u << rem) - 1u);
+			_bitBuf >>= rem;
+			_bitsLeft -= (int)rem;
+			_bitPos += rem;
+			return lo | (hi << 16);
+		}
+
+		FORCEINLINE uint32 peek7() {
+			ensure16();
+			return _bitBuf & 0x7Fu;
+		}
+
+		FORCEINLINE void consume(uint32 n) {
+			_bitBuf >>= n;
+			_bitsLeft -= (int)n;
+			_bitPos += n;
+		}
+
+		void skip(uint32 n) {
+			while (n > 16) {
+				getBits<16>();
+				n -= 16;
+			}
+			if (n > 0)
+				getBits(n);
+		}
+
+		FORCEINLINE uint32 pos() const { return _bitPos; }
+		FORCEINLINE uint32 size() const { return _bitSize; }
+
+	private:
+		const byte *_data;
+		uint32 _validBytes;
+		uint32 _bytePos;
+		uint32 _bitBuf;
+		int _bitsLeft;
+		uint32 _bitPos;
+		uint32 _bitSize;
+	};
+
 	static const int kAudioChannelsMax  = 2;
 	static const int kAudioBlockSizeMax = (kAudioChannelsMax << 11);
 
@@ -106,7 +215,7 @@ private:
 
 		uint32 sampleCount;
 
-		Common::BitStream32LELSB *bits;
+		BinkBitReader *bits;
 
 		bool first;
 
@@ -139,7 +248,7 @@ private:
 		uint32 offset;
 		uint32 size;
 
-		Common::BitStream32LELSB *bits;
+		BinkBitReader *bits;
 
 		VideoFrame();
 		~VideoFrame();
@@ -153,6 +262,7 @@ private:
 		uint16 getWidth() const override { return _width; }
 		uint16 getHeight() const  override{ return _height; }
 		Graphics::PixelFormat getPixelFormat() const override { return _pixelFormat; }
+		bool hasAlpha() const { return _hasAlpha; }
 		bool setOutputPixelFormat(const Graphics::PixelFormat &format) override {
 			if (format.bytesPerPixel != 2 && format.bytesPerPixel != 4)
 				return false;
@@ -170,6 +280,9 @@ private:
 
 		/** Decode a video packet. */
 		void decodePacket(VideoFrame &frame);
+		void setHalfResolutionOutput(bool enable);
+		void setDeferColorConversion(bool defer) { _deferColorConversion = defer; }
+		const Graphics::Surface *convertDeferredFrame();
 
 		Common::Rational getFrameRate() const override { return _frameRate; }
 
@@ -191,11 +304,11 @@ private:
 
 			uint32 pitch;
 
-			int coordMap[64];
-			int coordScaledMap1[64];
-			int coordScaledMap2[64];
-			int coordScaledMap3[64];
-			int coordScaledMap4[64];
+			const int *coordMap;
+			const int *coordScaledMap1;
+			const int *coordScaledMap2;
+			const int *coordScaledMap3;
+			const int *coordScaledMap4;
 		};
 
 		/** IDs for different data types used in Bink video codec. */
@@ -261,12 +374,14 @@ private:
 
 		bool _hasAlpha;   ///< Do video frames have alpha?
 		bool _swapPlanes; ///< Are the planes ordered (A)YVU instead of (A)YUV?
+		bool _halfResOutput;
+		bool _deferColorConversion;
+
+		void convertPlanesToSurface(byte *const planes[4]);
 
 		Common::Rational _frameRate;
 
 		Bundle _bundles[kSourceMAX]; ///< Bundles for decoding all data types.
-
-		Common::Huffman<Common::BitStream32LELSB> *_huffman[16]; ///< The 16 Huffman codebooks used in Bink decoding.
 
 		/** Huffman codebooks to use for decoding high nibbles in color data types. */
 		Huffman _colHighHuffman[16];
@@ -277,6 +392,12 @@ private:
 		uint32 _yBlockHeight;  ///< Height of the Y plane in blocks
 		uint32 _uvBlockWidth;  ///< Width of the U and V planes in blocks
 		uint32 _uvBlockHeight; ///< Height of the U and V planes in blocks
+
+		int _coordMap[2][64];
+		int _coordScaledMap1[2][64];
+		int _coordScaledMap2[2][64];
+		int _coordScaledMap3[2][64];
+		int _coordScaledMap4[2][64];
 
 		byte *_curPlanes[4]; ///< The 4 color planes, YUVA, current frame.
 		byte *_oldPlanes[4]; ///< The 4 color planes, YUVA, last frame.
@@ -304,7 +425,17 @@ private:
 		byte getHuffmanSymbol(VideoFrame &video, Huffman &huffman);
 
 		/** Get a direct value out of a bundle. */
-		int32 getBundleValue(Source source);
+		FORCEINLINE int32 getBundleValue(Source source) {
+			if ((source < kSourceXOff) || (source == kSourceRun))
+				return *_bundles[source].curPtr++;
+
+			if ((source == kSourceXOff) || (source == kSourceYOff))
+				return (int8)*_bundles[source].curPtr++;
+
+			int16 ret = *((int16 *)_bundles[source].curPtr);
+			_bundles[source].curPtr += 2;
+			return ret;
+		}
 		/** Read a count value out of a bundle. */
 		uint32 readBundleCount(VideoFrame &video, Bundle &bundle);
 
@@ -351,6 +482,8 @@ public:
 		BinkAudioTrack(uint16 sampleRate, uint16 flags, Audio::Mixer::SoundType soundType);
 		~BinkAudioTrack();
 
+		/** Decode an audio packet of size bytes from packet memory. */
+		void decodePacket(const byte *data, uint32 size);
 		/** Decode the audio packet of size bytes at the position of the stream. */
 		void decodePacket(Common::SeekableReadStream &stream, uint32 size);
 
@@ -382,6 +515,8 @@ public:
 
 private:
 	Common::SeekableReadStream *_bink;
+	byte *_packetBuffer;
+	uint32 _packetBufferCap;
 
 	uint32 _audioTrackCount;               ///< The number of audio tracks.
 	Common::Array<VideoFrame> _frames;      ///< All video frames.

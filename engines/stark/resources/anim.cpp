@@ -345,11 +345,25 @@ void AnimVideo::ensureSmackerLoaded() {
 	Common::SeekableReadStream *stream = StarkArchiveLoader->getExternalFile(_smackerFile, _archiveName);
 	if (overrideStreamBink) {
 		_smacker->loadBink(overrideStreamBink);
-		_smacker->readOriginalSize(stream);
+		if (stream) {
+			_smacker->readOriginalSize(stream);
+		} else {
+			warning("AnimVideo: failed to open '%s' in '%s'", _smackerFile.toString().c_str(), _archiveName.toString().c_str());
+		}
 	} else if (overrideStreamSmacker) {
 		_smacker->loadSmacker(overrideStreamSmacker);
-		_smacker->readOriginalSize(stream);
+		if (stream) {
+			_smacker->readOriginalSize(stream);
+		} else {
+			warning("AnimVideo: failed to open '%s' in '%s'", _smackerFile.toString().c_str(), _archiveName.toString().c_str());
+		}
 	} else {
+		if (!stream) {
+			warning("AnimVideo: failed to open '%s' in '%s'", _smackerFile.toString().c_str(), _archiveName.toString().c_str());
+			delete _smacker;
+			_smacker = nullptr;
+			return;
+		}
 		_smacker->loadSmacker(stream);
 	}
 
@@ -360,6 +374,11 @@ void AnimVideo::ensureSmackerLoaded() {
 
 void AnimVideo::applyToItem(Item *item) {
 	Anim::applyToItem(item);
+#if defined(__PSP__)
+	if (item && !item->isEnabled()) {
+		return;
+	}
+#endif
 	if (isInUse()) {
 		ensureSmackerLoaded();
 	}
@@ -408,6 +427,10 @@ void AnimVideo::onGameLoop() {
 
 		if (_shouldResetItem) {
 			resetItem();
+			// Resetting the last item can release the PSP decoder.
+			if (!_smacker || !isInUse()) {
+				return;
+			}
 		}
 
 		if (_loop) {

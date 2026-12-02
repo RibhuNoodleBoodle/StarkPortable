@@ -19,6 +19,11 @@
  *
  */
 
+#if defined(__PSP__) && defined(STARK_PSP_TRANSITION_DIAGNOSTICS)
+#include <malloc.h>
+#include <pspkernel.h>
+#endif
+
 #include "engines/stark/services/resourceprovider.h"
 
 #include "engines/stark/resources/bookmark.h"
@@ -39,6 +44,13 @@
 #include "engines/stark/services/stateprovider.h"
 #include "engines/stark/services/userinterface.h"
 #include "engines/stark/gfx/driver.h"
+
+#if defined(__PSP__) && defined(STARK_PSP_TRANSITION_DIAGNOSTICS)
+#include "backends/platform/psp/trace.h"
+#define TRANSITION_TRACE(phase, level, location) PspDebugTrace(false, "[STARK-TRANSITION] %s %02x/%02x heap=%u free=%u max=%u\n", phase, (uint)(level), (uint)(location), (uint)mallinfo().uordblks, (uint)sceKernelTotalFreeMemSize(), (uint)sceKernelMaxFreeMemSize())
+#else
+#define TRANSITION_TRACE(phase, level, location) do {} while (0)
+#endif
 
 namespace Stark {
 
@@ -157,9 +169,19 @@ void ResourceProvider::popCurrentLocation() {
 }
 
 void ResourceProvider::requestLocationChange(uint16 level, uint16 location) {
+	TRANSITION_TRACE("request", level, location);
 #if defined(__PSP__)
+	// Discard any unperformed pending request before purging so we never evict _global->getCurrent()
+	if (_locationChangeRequest && !_locations.empty() && _locations.back() != _global->getCurrent()) {
+		Current *pending = _locations.back();
+		_locations.pop_back();
+		releaseLocationEntry(pending);
+		_locationChangeRequest = false;
+		TRANSITION_TRACE("superseded pending", level, location);
+	}
 	// Unload any previously inactive locations before opening archives for the next room
 	purgeOldLocations();
+	TRANSITION_TRACE("pre-purge complete", level, location);
 #endif
 	Current *currentLocation = new Current();
 	_locations.push_back(currentLocation);
@@ -171,6 +193,7 @@ void ResourceProvider::requestLocationChange(uint16 level, uint16 location) {
 
 	// Load the archive, and get the resource sub-tree root
 	bool newlyLoaded = _archiveLoader->load(levelArchive);
+	TRANSITION_TRACE("level archive loaded", level, location);
 	currentLocation->setLevel(_archiveLoader->useRoot<Resources::Level>(levelArchive));
 
 	// If we just loaded a resource tree, restore its state
@@ -186,6 +209,7 @@ void ResourceProvider::requestLocationChange(uint16 level, uint16 location) {
 
 	// Load the archive, and get the resource sub-tree root
 	newlyLoaded = _archiveLoader->load(locationArchive);
+	TRANSITION_TRACE("room archive loaded", level, location);
 	currentLocation->setLocation(_archiveLoader->useRoot<Resources::Location>(locationArchive));
 
 	if (currentLocation->getLocation()->has3DLayer()) {
@@ -202,6 +226,7 @@ void ResourceProvider::requestLocationChange(uint16 level, uint16 location) {
 		currentLocation->getLocation()->onAllLoaded();
 		_stateProvider->restoreLocationState(currentLocation->getLevel(), currentLocation->getLocation());
 	}
+	TRANSITION_TRACE("room state restored", level, location);
 
 	_locationChangeRequest = true;
 }
@@ -210,6 +235,7 @@ void ResourceProvider::performLocationChange() {
 	Current *current = _locations.back();
 	Current *previous = _global->getCurrent();
 	bool levelChanged = !previous || previous->getLevel() != current->getLevel();
+	TRANSITION_TRACE("perform", current->getLevel()->getIndex(), current->getLocation()->getIndex());
 
 	// Exit the previous location
 	if (previous) {
@@ -224,6 +250,7 @@ void ResourceProvider::performLocationChange() {
 		previous->getLevel()->onExitLocation();
 		_global->getLevel()->onExitLocation();
 	}
+	TRANSITION_TRACE("exit complete", current->getLevel()->getIndex(), current->getLocation()->getIndex());
 
 	// Clear all pointers to location objects in the UI instances
 	StarkUserInterface->clearLocationDependentState();
@@ -235,6 +262,7 @@ void ResourceProvider::performLocationChange() {
 	_global->getLevel()->onEnterLocation();
 	current->getLevel()->onEnterLocation();
 	current->getLocation()->onEnterLocation();
+	TRANSITION_TRACE("enter complete", current->getLevel()->getIndex(), current->getLocation()->getIndex());
 
 	if (current->getLocation()->has3DLayer()) {
 		// Fetch the scene item for April
@@ -249,6 +277,7 @@ void ResourceProvider::performLocationChange() {
 	} else {
 		setAprilInitialPosition();
 		setScrollInitialPosition();
+		TRANSITION_TRACE("position complete", current->getLevel()->getIndex(), current->getLocation()->getIndex());
 
 		// Trigger location change scripts
 		if (levelChanged) {
@@ -256,9 +285,12 @@ void ResourceProvider::performLocationChange() {
 		}
 		runLocationChangeScripts(current->getLocation(), Resources::Script::kCallModeEnterLocation);
 	}
+	TRANSITION_TRACE("scripts complete", current->getLevel()->getIndex(), current->getLocation()->getIndex());
 
 	current->getLocation()->resetAnimationBlending();
+	TRANSITION_TRACE("animation reset", current->getLevel()->getIndex(), current->getLocation()->getIndex());
 	purgeOldLocations();
+	TRANSITION_TRACE("post-purge complete", current->getLevel()->getIndex(), current->getLocation()->getIndex());
 
 	if (StarkGfx) {
 		StarkGfx->onLocationChanged(current->getLevel()->getIndex(), current->getLocation()->getIndex(), true);
@@ -323,24 +355,34 @@ void ResourceProvider::setScrollInitialPosition() {
 	location->scrollToCharacterImmediate();
 }
 
+void ResourceProvider::releaseLocationEntry(Current *location) {
+	_stateProvider->saveLocationState(location->getLevel(), location->getLocation());
+	_stateProvider->saveLevelState(location->getLevel());
+
+	_archiveLoader->returnRoot(_archiveLoader->buildArchiveName(location->getLevel(), location->getLocation()));
+	_archiveLoader->returnRoot(_archiveLoader->buildArchiveName(location->getLevel()));
+
+	delete location;
+}
+
 void ResourceProvider::purgeOldLocations() {
 #if defined(__PSP__)
 	const uint maxLocations = 1;
 #else
 	const uint maxLocations = 2;
 #endif
-	while (_locations.size() > maxLocations) {
-		Current *location = _locations.front();
+	Current *active = _global->getCurrent();
+	Current *pending = (_locationChangeRequest && !_locations.empty()) ? _locations.back() : nullptr;
 
-		_stateProvider->saveLocationState(location->getLevel(), location->getLocation());
-		_stateProvider->saveLevelState(location->getLevel());
+	for (CurrentList::iterator it = _locations.begin(); it != _locations.end() && _locations.size() > maxLocations;) {
+		Current *location = *it;
+		if (location == active || location == pending) {
+			++it;
+			continue;
+		}
 
-		_archiveLoader->returnRoot(_archiveLoader->buildArchiveName(location->getLevel(), location->getLocation()));
-		_archiveLoader->returnRoot(_archiveLoader->buildArchiveName(location->getLevel()));
-
-		delete location;
-
-		_locations.pop_front();
+		releaseLocationEntry(location);
+		it = _locations.erase(it);
 	}
 
 	_archiveLoader->unloadUnused();
@@ -364,6 +406,8 @@ void ResourceProvider::commitActiveLocationsState() {
 }
 
 void ResourceProvider::shutdown() {
+	_locationChangeRequest = false;
+	_restoreCurrentState = false;
 	_stateProvider->clear();
 
 	_locationStack.clear();
@@ -395,6 +439,12 @@ void ResourceProvider::shutdown() {
 	_global->setApril(nullptr);
 
 	_archiveLoader->unloadUnused();
+
+#if defined(__PSP__)
+	if (StarkServices::instance().gfx) {
+		StarkGfx->onLocationChanged(0xFFFFu, 0xFFFFu, true);
+	}
+#endif
 }
 
 Resources::Level *ResourceProvider::getLevelFromLocation(Resources::Location *location) const {

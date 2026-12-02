@@ -79,12 +79,9 @@ public:
 		uint32 materialId;
 		SeamVertex *srcVerts;
 		uint16 *indices;
-		SeamVertHW *dynHwVerts;
-		SeamVertCpuLit *dynCpuVerts;
 		uint32 vertexCount;
 		uint32 indexCount;
 		uint32 staticAllocBytes;
-		uint32 dynAllocBytes;
 	};
 
 	explicit PspGuActorRenderer(PspGuDriver *gfx);
@@ -92,24 +89,22 @@ public:
 
 	void render(const Math::Vector3d &position, float direction, const Common::Array<Gfx::LightEntry *> &lights) override;
 
+	static void onModelDestroyed(const Model *model);
+	static uint32 reclaimIdleModelBatches(uint32 currentFrameSeq, uint32 minBytes);
+	static void clearAllSharedBatches();
+
 private:
-	void clearBatches();
-	void buildBatches();
-	void evaluateBindAuditAndSeamSkin(const Common::Array<Math::Matrix4> &boneMats, bool canHwLights);
 	Math::Vector3d computeShadowLightDirection(const Common::Array<Gfx::LightEntry *> &lights,
 	                                           const Math::Vector3d &actorPosition,
 	                                           const Math::Matrix3 &worldToModelRot) const;
 	void renderShadowPass(const Math::Matrix4 &projection, const Math::Matrix4 &view,
 	                      const Math::Matrix4 &model, const Math::Vector3d &position,
 	                      const Common::Array<Gfx::LightEntry *> &lights,
-	                      const Common::Array<BoneNode *> &bones) const;
+	                      const Common::Array<BoneNode *> &bones,
+	                      const Common::Array<RigidBatch> &rigidBatches,
+	                      const Common::Array<SeamBatch> &seamBatches) const;
 
 	PspGuDriver *_gfx;
-	Common::Array<RigidBatch> _rigidBatches;
-	Common::Array<SeamBatch> _seamBatches;
-	SeamVertCpuLit *_rigidCpuScratch;
-	uint32 _rigidCpuScratchCap;
-	bool _bindAudited;
 	uint32 _lastDrawnFrameSeq;
 };
 

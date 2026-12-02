@@ -30,11 +30,8 @@
 #include "common/textconsole.h"
 #include "common/intrinsics.h"
 #include "common/stream.h"
-#include "common/substream.h"
 #include "common/file.h"
 #include "common/str.h"
-#include "common/bitstream.h"
-#include "common/compression/huffman.h"
 #include "common/system.h"
 
 #include "graphics/yuv_to_rgb.h"
@@ -63,8 +60,22 @@ static const uint32 kDCStartBits = 11;
 
 namespace Video {
 
+namespace {
+
+struct BinkHuffLutEntry {
+	uint8 sym;
+	uint8 len;
+};
+
+static BinkHuffLutEntry s_binkHuffLut[16][128];
+static bool s_binkHuffInit = false;
+
+} // namespace
+
 BinkDecoder::BinkDecoder() {
 	_bink = 0;
+	_packetBuffer = nullptr;
+	_packetBufferCap = 0;
 	_audioTrackCount = 0;
 }
 
@@ -144,6 +155,15 @@ bool BinkDecoder::loadStream(Common::SeekableReadStream *stream) {
 
 	_frames[frameCount - 1].size = _bink->size() - _frames[frameCount - 1].offset;
 
+	uint32 cap = largestFrameSize + 16;
+	if (cap < 4096)
+		cap = 4096;
+	if (cap > _packetBufferCap) {
+		delete[] _packetBuffer;
+		_packetBuffer = new byte[cap];
+		_packetBufferCap = cap;
+	}
+
 	return true;
 }
 
@@ -152,6 +172,10 @@ void BinkDecoder::close() {
 
 	delete _bink;
 	_bink = 0;
+
+	delete[] _packetBuffer;
+	_packetBuffer = nullptr;
+	_packetBufferCap = 0;
 
 	_audioTrackCount = 0;
 	_frames.clear();
@@ -165,14 +189,29 @@ void BinkDecoder::readNextPacket() {
 
 	VideoFrame &frame = _frames[videoTrack->getCurFrame() + 1];
 
-	if (!_bink->seek(frame.offset))
+	if (_bink->pos() != (int64)frame.offset && !_bink->seek(frame.offset))
 		error("Bad bink seek");
 
 	uint32 frameSize = frame.size;
+	if (frameSize + 16 > _packetBufferCap) {
+		delete[] _packetBuffer;
+		_packetBufferCap = frameSize + 16;
+		_packetBuffer = new byte[_packetBufferCap];
+	}
+
+	const uint32 bytesRead = _bink->read(_packetBuffer, frameSize);
+	if (bytesRead < frameSize)
+		memset(_packetBuffer + bytesRead, 0, frameSize - bytesRead);
+	memset(_packetBuffer + frameSize, 0, 16);
+
+	const byte *pkt = _packetBuffer;
 
 	for (uint32 i = 0; i < _audioTrackCount; i++) {
-		uint32 audioPacketLength = _bink->readUint32LE();
+		if (frameSize < 4)
+			error("Audio packet too big for the frame");
 
+		uint32 audioPacketLength = READ_LE_UINT32(pkt);
+		pkt += 4;
 		frameSize -= 4;
 
 		if (frameSize < audioPacketLength)
@@ -181,26 +220,19 @@ void BinkDecoder::readNextPacket() {
 		if (audioPacketLength >= 4) {
 			// Get our track - audio index plus one as the first track is video
 			BinkAudioTrack *audioTrack = (BinkAudioTrack *)getTrack(i + 1);
-			uint32 audioPacketEnd = _bink->pos() + audioPacketLength;
-
-			audioTrack->decodePacket(*_bink, audioPacketLength);
-
-			_bink->seek(audioPacketEnd);
-
-			frameSize -= audioPacketLength;
+			audioTrack->decodePacket(pkt, audioPacketLength);
 		}
+
+		pkt += audioPacketLength;
+		frameSize -= audioPacketLength;
 	}
 
-	uint32 videoPacketStart = _bink->pos();
-	uint32 videoPacketEnd   = _bink->pos() + frameSize;
-
-	frame.bits = new Common::BitStream32LELSB(new Common::SeekableSubReadStream(_bink,
-			videoPacketStart, videoPacketEnd), DisposeAfterUse::YES);
+	BinkBitReader videoBits(pkt, frameSize);
+	frame.bits = &videoBits;
 
 	videoTrack->decodePacket(frame);
 
-	delete frame.bits;
-	frame.bits = 0;
+	frame.bits = nullptr;
 }
 
 VideoDecoder::AudioTrack *BinkDecoder::getAudioTrack(int index) {
@@ -217,7 +249,6 @@ BinkDecoder::VideoFrame::VideoFrame() : bits(0) {
 }
 
 BinkDecoder::VideoFrame::~VideoFrame() {
-	delete bits;
 }
 
 
@@ -225,8 +256,6 @@ BinkDecoder::AudioInfo::AudioInfo() : bits(0), bands(0), rdft(0), dct(0) {
 }
 
 BinkDecoder::AudioInfo::~AudioInfo() {
-	delete bits;
-
 	delete[] bands;
 
 	delete rdft;
@@ -234,11 +263,9 @@ BinkDecoder::AudioInfo::~AudioInfo() {
 }
 
 BinkDecoder::BinkVideoTrack::BinkVideoTrack(uint32 width, uint32 height, uint32 frameCount, const Common::Rational &frameRate, bool swapPlanes, bool hasAlpha, uint32 id) :
-		_frameCount(frameCount), _frameRate(frameRate), _swapPlanes(swapPlanes), _hasAlpha(hasAlpha), _id(id), _surface(nullptr) {
+		_frameCount(frameCount), _frameRate(frameRate), _swapPlanes(swapPlanes), _hasAlpha(hasAlpha), _id(id), _surface(nullptr),
+		_halfResOutput(false), _deferColorConversion(false) {
 	_curFrame = -1;
-
-	for (int i = 0; i < 16; i++)
-		_huffman[i] = 0;
 
 	for (int i = 0; i < kSourceMAX; i++) {
 		_bundles[i].countLength = 0;
@@ -292,6 +319,18 @@ BinkDecoder::BinkVideoTrack::BinkVideoTrack(uint32 width, uint32 height, uint32 
 	memset(_curPlanes[3], 255, _yBlockWidth  * 8 * _yBlockHeight  * 8);
 	memset(_oldPlanes[3], 255, _yBlockWidth  * 8 * _yBlockHeight  * 8);
 
+	const uint32 pitches[2] = { _yBlockWidth * 8, _uvBlockWidth * 8 };
+	for (int p = 0; p < 2; p++) {
+		const int pitch = (int)pitches[p];
+		for (int i = 0; i < 64; i++) {
+			_coordMap[p][i]        = (i & 7) + (i >> 3) * pitch;
+			_coordScaledMap1[p][i] = ((i & 7) * 2 + 0) + (((i >> 3) * 2 + 0) * pitch);
+			_coordScaledMap2[p][i] = ((i & 7) * 2 + 1) + (((i >> 3) * 2 + 0) * pitch);
+			_coordScaledMap3[p][i] = ((i & 7) * 2 + 0) + (((i >> 3) * 2 + 1) * pitch);
+			_coordScaledMap4[p][i] = ((i & 7) * 2 + 1) + (((i >> 3) * 2 + 1) * pitch);
+		}
+	}
+
 	initBundles();
 	initHuffman();
 }
@@ -304,11 +343,6 @@ BinkDecoder::BinkVideoTrack::~BinkVideoTrack() {
 
 	deinitBundles();
 
-	for (int i = 0; i < 16; i++) {
-		delete _huffman[i];
-		_huffman[i] = 0;
-	}
-
 	if (_surface) {
 		_surface->free();
 		delete _surface;
@@ -320,6 +354,44 @@ Common::Rational BinkDecoder::getFrameRate() {
 	BinkVideoTrack *videoTrack = (BinkVideoTrack *)getTrack(0);
 
 	return videoTrack->getFrameRate();
+}
+
+bool BinkDecoder::hasAlpha() const {
+	return isVideoLoaded() && static_cast<const BinkVideoTrack *>(getTrack(0))->hasAlpha();
+}
+
+void BinkDecoder::setHalfResolutionOutput(bool enable) {
+	if (isVideoLoaded()) {
+		static_cast<BinkVideoTrack *>(getTrack(0))->setHalfResolutionOutput(enable);
+	}
+}
+
+const Graphics::Surface *BinkDecoder::decodeNextFrameCatchUp(uint maxFrames) {
+	if (!isVideoLoaded() || maxFrames <= 1) {
+		return decodeNextFrame();
+	}
+	BinkVideoTrack *videoTrack = static_cast<BinkVideoTrack *>(getTrack(0));
+	const Common::Rational fr = videoTrack->getFrameRate();
+	const uint32 frameDurationMs = (fr.getNumerator() > 0)
+			? (uint32)((1000u * (uint32)fr.getDenominator()) / (uint32)fr.getNumerator())
+			: 66u;
+
+	for (uint decoded = 0; decoded < maxFrames; ++decoded) {
+		const bool hasNextAfterThis = (videoTrack->getCurFrame() + 2) < videoTrack->getFrameCount();
+		const bool canDefer = (decoded + 1 < maxFrames) &&
+		                      hasNextAfterThis &&
+		                      !videoTrack->endOfTrack() &&
+		                      (getTime() >= videoTrack->getNextFrameStartTime() + frameDurationMs);
+		videoTrack->setDeferColorConversion(canDefer);
+		const Graphics::Surface *surf = decodeNextFrame();
+		if (!canDefer) {
+			videoTrack->setDeferColorConversion(false);
+			return surf;
+		}
+	}
+
+	videoTrack->setDeferColorConversion(false);
+	return videoTrack->convertDeferredFrame();
 }
 
 bool BinkDecoder::seekIntern(const Audio::Timestamp &time) {
@@ -345,8 +417,10 @@ bool BinkDecoder::seekIntern(const Audio::Timestamp &time) {
 		return true;
 	}
 
+	videoTrack->setDeferColorConversion(true);
 	while (getCurFrame() < (int32)frame - 1)
 		decodeNextFrame();
+	videoTrack->setDeferColorConversion(false);
 
 	// Skip decoded audio between the keyframe and the target frame
 	for (uint32 i = 0; i < _audioTrackCount; i++) {
@@ -433,18 +507,63 @@ bool BinkDecoder::BinkVideoTrack::rewind() {
 	return true;
 }
 
-void BinkDecoder::BinkVideoTrack::decodePacket(VideoFrame &frame) {
-	assert(frame.bits);
+void BinkDecoder::BinkVideoTrack::setHalfResolutionOutput(bool enable) {
+	const bool newVal = enable && !_hasAlpha && _width >= 4 && _height >= 4;
+	if (_halfResOutput != newVal) {
+		if (_surface) {
+			_surface->free();
+			delete _surface;
+			_surface = nullptr;
+		}
+		_halfResOutput = newVal;
+	}
+}
 
+void BinkDecoder::BinkVideoTrack::convertPlanesToSurface(byte *const planes[4]) {
 	if (!_surface) {
 		_surface = new Graphics::Surface();
-		_surface->create(_surfaceWidth, _surfaceHeight, _pixelFormat);
-		// Since we over-allocate to make surfaces even-sized
-		// we need to set the actual VIDEO size back into the
-		// surface.
-		_surface->h = _height;
-		_surface->w = _width;
+		if (_halfResOutput && !_hasAlpha) {
+			_surface->create(_surfaceWidth >> 1, _surfaceHeight >> 1, _pixelFormat);
+			_surface->w = MAX<uint16>(1, _width >> 1);
+			_surface->h = (_height + 1) >> 1;
+		} else {
+			_surface->create(_surfaceWidth, _surfaceHeight, _pixelFormat);
+			// Since we over-allocate to make surfaces even-sized
+			// we need to set the actual VIDEO size back into the
+			// surface.
+			_surface->h = _height;
+			_surface->w = _width;
+		}
 	}
+
+	// Convert the YUV data we have to our format
+	// The width used here is the surface-width, and not the video-width
+	// to allow for odd-sized videos.
+	if (_hasAlpha) {
+		assert(planes[0] && planes[1] && planes[2] && planes[3]);
+		YUVToRGBMan.convert420Alpha(_surface, Graphics::YUVToRGBManager::kScaleITU, planes[0], planes[1], planes[2], planes[3],
+				_surfaceWidth, _surfaceHeight, _yBlockWidth * 8, _uvBlockWidth * 8);
+	} else if (_halfResOutput) {
+		assert(planes[0] && planes[1] && planes[2]);
+		YUVToRGBMan.convert420Half(_surface, Graphics::YUVToRGBManager::kScaleITU, planes[0], planes[1], planes[2],
+				_surfaceWidth, _surfaceHeight, _yBlockWidth * 8, _uvBlockWidth * 8);
+	} else {
+		assert(planes[0] && planes[1] && planes[2]);
+		YUVToRGBMan.convert420(_surface, Graphics::YUVToRGBManager::kScaleITU, planes[0], planes[1], planes[2],
+				_surfaceWidth, _surfaceHeight, _yBlockWidth * 8, _uvBlockWidth * 8);
+	}
+}
+
+const Graphics::Surface *BinkDecoder::BinkVideoTrack::convertDeferredFrame() {
+	if (_curFrame < 0) {
+		return _surface;
+	}
+	convertPlanesToSurface(_oldPlanes);
+	return _surface;
+}
+
+void BinkDecoder::BinkVideoTrack::decodePacket(VideoFrame &frame) {
+	assert(frame.bits);
 
 	if (_hasAlpha) {
 		if (_id == kBIKiID)
@@ -465,17 +584,8 @@ void BinkDecoder::BinkVideoTrack::decodePacket(VideoFrame &frame) {
 			break;
 	}
 
-	// Convert the YUV data we have to our format
-	// The width used here is the surface-width, and not the video-width
-	// to allow for odd-sized videos.
-	if (_hasAlpha) {
-		assert(_curPlanes[0] && _curPlanes[1] && _curPlanes[2] && _curPlanes[3]);
-		YUVToRGBMan.convert420Alpha(_surface, Graphics::YUVToRGBManager::kScaleITU, _curPlanes[0], _curPlanes[1], _curPlanes[2], _curPlanes[3],
-				_surfaceWidth, _surfaceHeight, _yBlockWidth * 8, _uvBlockWidth * 8);
-	} else {
-		assert(_curPlanes[0] && _curPlanes[1] && _curPlanes[2]);
-		YUVToRGBMan.convert420(_surface, Graphics::YUVToRGBManager::kScaleITU, _curPlanes[0], _curPlanes[1], _curPlanes[2],
-				_surfaceWidth, _surfaceHeight, _yBlockWidth * 8, _uvBlockWidth * 8);
+	if (!_deferColorConversion) {
+		convertPlanesToSurface(_curPlanes);
 	}
 
 	// And swap the planes with the reference planes
@@ -501,14 +611,12 @@ void BinkDecoder::BinkVideoTrack::decodePlane(VideoFrame &video, int planeIdx, b
 	ctx.prevEnd   = _oldPlanes[planeIdx] + width * height;
 	ctx.pitch     = width;
 
-	for (int i = 0; i < 64; i++) {
-		ctx.coordMap[i] = (i & 7) + (i >> 3) * ctx.pitch;
-
-		ctx.coordScaledMap1[i] = ((i & 7) * 2 + 0) + (((i >> 3) * 2 + 0) * ctx.pitch);
-		ctx.coordScaledMap2[i] = ((i & 7) * 2 + 1) + (((i >> 3) * 2 + 0) * ctx.pitch);
-		ctx.coordScaledMap3[i] = ((i & 7) * 2 + 0) + (((i >> 3) * 2 + 1) * ctx.pitch);
-		ctx.coordScaledMap4[i] = ((i & 7) * 2 + 1) + (((i >> 3) * 2 + 1) * ctx.pitch);
-	}
+	const int mapIdx    = isChroma ? 1 : 0;
+	ctx.coordMap        = _coordMap[mapIdx];
+	ctx.coordScaledMap1 = _coordScaledMap1[mapIdx];
+	ctx.coordScaledMap2 = _coordScaledMap2[mapIdx];
+	ctx.coordScaledMap3 = _coordScaledMap3[mapIdx];
+	ctx.coordScaledMap4 = _coordScaledMap4[mapIdx];
 
 	for (int i = 0; i < kSourceMAX; i++) {
 		_bundles[i].countLength = _bundles[i].countLengths[isChroma ? 1 : 0];
@@ -709,26 +817,29 @@ void BinkDecoder::BinkVideoTrack::deinitBundles() {
 }
 
 void BinkDecoder::BinkVideoTrack::initHuffman() {
-	for (int i = 0; i < 16; i++)
-		_huffman[i] = new Common::Huffman<Common::BitStream32LELSB>(binkHuffmanLengths[i][15], 16, binkHuffmanCodes[i], binkHuffmanLengths[i]);
+	if (!s_binkHuffInit) {
+		for (int tree = 0; tree < 16; tree++) {
+			for (int sym = 0; sym < 16; sym++) {
+				const uint8 len = binkHuffmanLengths[tree][sym];
+				const uint32 code = binkHuffmanCodes[tree][sym];
+				const uint32 step = 1u << len;
+				for (uint32 idx = code; idx < 128u; idx += step) {
+					s_binkHuffLut[tree][idx].sym = (uint8)sym;
+					s_binkHuffLut[tree][idx].len = len;
+				}
+			}
+		}
+		s_binkHuffInit = true;
+	}
 }
 
-byte BinkDecoder::BinkVideoTrack::getHuffmanSymbol(VideoFrame &video, Huffman &huffman) {
-	return huffman.symbols[_huffman[huffman.index]->getSymbol(*video.bits)];
-}
+FORCEINLINE byte BinkDecoder::BinkVideoTrack::getHuffmanSymbol(VideoFrame &video, Huffman &huffman) {
+	if (huffman.index == 0)
+		return huffman.symbols[video.bits->getBits<4>()];
 
-int32 BinkDecoder::BinkVideoTrack::getBundleValue(Source source) {
-	if ((source < kSourceXOff) || (source == kSourceRun))
-		return *_bundles[source].curPtr++;
-
-	if ((source == kSourceXOff) || (source == kSourceYOff))
-		return (int8) *_bundles[source].curPtr++;
-
-	int16 ret = *((int16 *) _bundles[source].curPtr);
-
-	_bundles[source].curPtr += 2;
-
-	return ret;
+	const BinkHuffLutEntry &e = s_binkHuffLut[huffman.index][video.bits->peek7()];
+	video.bits->consume(e.len);
+	return huffman.symbols[e.sym];
 }
 
 uint32 BinkDecoder::BinkVideoTrack::readBundleCount(VideoFrame &video, Bundle &bundle) {
@@ -744,18 +855,40 @@ uint32 BinkDecoder::BinkVideoTrack::readBundleCount(VideoFrame &video, Bundle &b
 
 void BinkDecoder::BinkVideoTrack::blockSkip(DecodeContext &ctx) {
 	byte *dest = ctx.dest;
-	byte *prev = ctx.prev;
+	const byte *prev = ctx.prev;
 
-	for (int j = 0; j < 8; j++, dest += ctx.pitch, prev += ctx.pitch)
-		memcpy(dest, prev, 8);
+	if ((((uintptr)dest | (uintptr)prev) & 3u) == 0) {
+		const uint32 pitch = ctx.pitch;
+		for (int j = 0; j < 8; j++, dest += pitch, prev += pitch) {
+			uint32 *d = (uint32 *)dest;
+			const uint32 *p = (const uint32 *)prev;
+			d[0] = p[0];
+			d[1] = p[1];
+		}
+	} else {
+		for (int j = 0; j < 8; j++, dest += ctx.pitch, prev += ctx.pitch)
+			memcpy(dest, prev, 8);
+	}
 }
 
 void BinkDecoder::BinkVideoTrack::blockScaledSkip(DecodeContext &ctx) {
 	byte *dest = ctx.dest;
-	byte *prev = ctx.prev;
+	const byte *prev = ctx.prev;
 
-	for (int j = 0; j < 16; j++, dest += ctx.pitch, prev += ctx.pitch)
-		memcpy(dest, prev, 16);
+	if ((((uintptr)dest | (uintptr)prev) & 3u) == 0) {
+		const uint32 pitch = ctx.pitch;
+		for (int j = 0; j < 16; j++, dest += pitch, prev += pitch) {
+			uint32 *d = (uint32 *)dest;
+			const uint32 *p = (const uint32 *)prev;
+			d[0] = p[0];
+			d[1] = p[1];
+			d[2] = p[2];
+			d[3] = p[3];
+		}
+	} else {
+		for (int j = 0; j < 16; j++, dest += ctx.pitch, prev += ctx.pitch)
+			memcpy(dest, prev, 16);
+	}
 }
 
 void BinkDecoder::BinkVideoTrack::blockScaledRun(DecodeContext &ctx) {
@@ -819,8 +952,20 @@ void BinkDecoder::BinkVideoTrack::blockScaledFill(DecodeContext &ctx) {
 	byte v = getBundleValue(kSourceColors);
 
 	byte *dest = ctx.dest;
-	for (int i = 0; i < 16; i++, dest += ctx.pitch)
-		memset(dest, v, 16);
+	if (((uintptr)dest & 3u) == 0) {
+		const uint32 v4 = (uint32)v * 0x01010101u;
+		const uint32 pitch = ctx.pitch;
+		for (int i = 0; i < 16; i++, dest += pitch) {
+			uint32 *d = (uint32 *)dest;
+			d[0] = v4;
+			d[1] = v4;
+			d[2] = v4;
+			d[3] = v4;
+		}
+	} else {
+		for (int i = 0; i < 16; i++, dest += ctx.pitch)
+			memset(dest, v, 16);
+	}
 }
 
 void BinkDecoder::BinkVideoTrack::blockScaledPattern(DecodeContext &ctx) {
@@ -954,8 +1099,18 @@ void BinkDecoder::BinkVideoTrack::blockFill(DecodeContext &ctx) {
 	byte v = getBundleValue(kSourceColors);
 
 	byte *dest = ctx.dest;
-	for (int i = 0; i < 8; i++, dest += ctx.pitch)
-		memset(dest, v, 8);
+	if (((uintptr)dest & 3u) == 0) {
+		const uint32 v4 = (uint32)v * 0x01010101u;
+		const uint32 pitch = ctx.pitch;
+		for (int i = 0; i < 8; i++, dest += pitch) {
+			uint32 *d = (uint32 *)dest;
+			d[0] = v4;
+			d[1] = v4;
+		}
+	} else {
+		for (int i = 0; i < 8; i++, dest += ctx.pitch)
+			memset(dest, v, 8);
+	}
 }
 
 void BinkDecoder::BinkVideoTrack::blockInter(DecodeContext &ctx) {
@@ -1500,20 +1655,31 @@ Audio::AudioStream *BinkDecoder::BinkAudioTrack::getAudioStream() const {
 }
 
 void BinkDecoder::BinkAudioTrack::decodePacket(Common::SeekableReadStream &stream, uint32 size) {
-	uint32 audioPacketStart = stream.pos();
-	uint32 audioPacketEnd   = stream.pos() + size;
+	if (size < 4)
+		return;
+	byte *buf = new byte[size + 4];
+	const uint32 bytesRead = stream.read(buf, size);
+	if (bytesRead < size)
+		memset(buf + bytesRead, 0, size - bytesRead);
+	memset(buf + size, 0, 4);
+	decodePacket(buf, size);
+	delete[] buf;
+}
+
+void BinkDecoder::BinkAudioTrack::decodePacket(const byte *data, uint32 size) {
+	if (size < 4)
+		return;
 
 	//                         Number of samples in bytes
-	_audioInfo->sampleCount = stream.readUint32LE() / (2 * _audioInfo->channels);
+	_audioInfo->sampleCount = READ_LE_UINT32(data) / (2 * _audioInfo->channels);
 
-	_audioInfo->bits = new Common::BitStream32LELSB(new Common::SeekableSubReadStream(&stream,
-			audioPacketStart + 4, audioPacketEnd), DisposeAfterUse::YES);
+	BinkBitReader audioBits(data + 4, size - 4);
+	_audioInfo->bits = &audioBits;
 
 	int outSize = _audioInfo->frameLen * _audioInfo->channels;
 
 	while (_audioInfo->bits->pos() < _audioInfo->bits->size()) {
 		int16 *out = (int16 *)malloc(outSize * 2);
-		memset(out, 0, outSize * 2);
 
 		audioBlock(out);
 
@@ -1531,8 +1697,7 @@ void BinkDecoder::BinkAudioTrack::decodePacket(Common::SeekableReadStream &strea
 			_audioInfo->bits->skip(32 - (_audioInfo->bits->pos() & 0x1F));
 	}
 
-	delete _audioInfo->bits;
-	_audioInfo->bits = 0;
+	_audioInfo->bits = nullptr;
 }
 
 void BinkDecoder::BinkAudioTrack::audioBlock(int16 *out) {
@@ -1564,12 +1729,13 @@ void BinkDecoder::BinkAudioTrack::audioBlockDCT() {
 
 		readAudioCoeffs(coeffs);
 
-		coeffs[0] /= 0.5;
+		coeffs[0] *= 2.0f;
 
 		_audioInfo->dct->calc(coeffs);
 
+		const float scale = (float)_audioInfo->frameLen * 0.5f;
 		for (uint32 j = 0; j < _audioInfo->frameLen; j++)
-			coeffs[j] *= (_audioInfo->frameLen / 2.0);
+			coeffs[j] *= scale;
 	}
 
 }
@@ -1594,11 +1760,19 @@ void BinkDecoder::BinkAudioTrack::readAudioCoeffs(float *coeffs) {
 
 	float quant[25];
 
+	static float s_quantBase[96];
+	static bool s_quantInit = false;
+	if (!s_quantInit) {
+		for (int idx = 0; idx < 96; ++idx)
+			//                              0.066399999 / log10(M_E)
+			s_quantBase[idx] = expf((float)idx * 0.15289164787221953823f);
+		s_quantInit = true;
+	}
+
 	for (uint32 i = 0; i < _audioInfo->bandCount; i++) {
 		int value = _audioInfo->bits->getBits<8>();
 
-		//                              0.066399999 / log10(M_E)
-		quant[i] = exp(MIN(value, 95) * 0.15289164787221953823f) * _audioInfo->root;
+		quant[i] = s_quantBase[CLIP<int>(value, 0, 95)] * _audioInfo->root;
 	}
 
 	float q = 0.0;
@@ -1655,7 +1829,11 @@ void BinkDecoder::BinkAudioTrack::readAudioCoeffs(float *coeffs) {
 }
 
 static inline int floatToInt16One(float src) {
-	return (int16)CLIP<int>((int)floor(src + 0.5), -32768, 32767);
+	if (src >= 32767.0f)
+		return 32767;
+	if (src <= -32768.0f)
+		return -32768;
+	return (int)(src + 32768.5f) - 32768;
 }
 
 void BinkDecoder::BinkAudioTrack::floatToInt16Interleave(int16 *dst, const float **src, uint32 length, uint8 channels) {
@@ -1672,9 +1850,17 @@ void BinkDecoder::BinkAudioTrack::floatToInt16Interleave(int16 *dst, const float
 }
 
 float BinkDecoder::BinkAudioTrack::getFloat() {
+	static float s_pow2Table[32];
+	static bool s_pow2Init = false;
+	if (!s_pow2Init) {
+		for (int p = 0; p < 32; ++p)
+			s_pow2Table[p] = ldexpf(1.0f, p - 23);
+		s_pow2Init = true;
+	}
+
 	int power = _audioInfo->bits->getBits<5>();
 
-	float f = ldexp((float)_audioInfo->bits->getBits<23>(), power - 23);
+	float f = (float)_audioInfo->bits->getBits<23>() * s_pow2Table[power];
 
 	if (_audioInfo->bits->getBit())
 		f = -f;
@@ -1719,7 +1905,7 @@ void BinkDecoder::initAudioTrack(AudioInfo &audio) {
 
 	audio.overlapLen = audio.frameLen / 16;
 	audio.blockSize  = (audio.frameLen - audio.overlapLen) * audio.channels;
-	audio.root       = 2.0 / sqrt((double)audio.frameLen);
+	audio.root       = 2.0f / sqrtf((float)audio.frameLen);
 
 	uint32 sampleRateHalf = (audio.sampleRate + 1) / 2;
 

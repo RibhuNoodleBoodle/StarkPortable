@@ -34,6 +34,10 @@
 #include <psputils.h>
 
 #include "backends/platform/psp/psp_gu_session.h"
+#include "backends/platform/psp/psppixelformat.h"
+#ifdef STARK_PSP_TRANSITION_DIAGNOSTICS
+#include "backends/platform/psp/trace.h"
+#endif
 
 #include "engines/stark/formats/biffmesh.h"
 #include "engines/stark/scene.h"
@@ -69,6 +73,8 @@ struct SmokeVertex3D {
 
 const uint32 kPaddingSentinelAbgr = 0xFFFF00FFu;
 bool s_injectAllocFail = false;
+int s_allocsBeforeFailure = -1;
+bool s_injectRetryFail = false;
 #endif
 
 struct ColorVertex2D {
@@ -354,6 +360,12 @@ int pspGuClassifySurfacePsm(const Graphics::Surface *src, const byte *palette) {
 	if (!src || src->w <= 0 || src->h <= 0 || !src->getPixels()) {
 		return GU_PSM_8888;
 	}
+	if (!palette && src->format == PSPPixelFormat::convertToScummvmPixelFormat(PSPPixelFormat::Type_5650)) {
+		return GU_PSM_5650;
+	}
+	if (!palette && src->format == PSPPixelFormat::convertToScummvmPixelFormat(PSPPixelFormat::Type_5551)) {
+		return GU_PSM_5551;
+	}
 	if ((uint32)src->w * (uint32)src->h < 4096) {
 		return GU_PSM_8888;
 	}
@@ -427,6 +439,17 @@ void pspGuCopySurfaceRectToTile(const Graphics::Surface *src, const byte *palett
 	if (psm == GU_PSM_8888) {
 		pspGuCopySurfaceRectToRgba8888(src, palette, srcX, srcY, copyW, copyH,
 		                               static_cast<uint32 *>(dst), dstStride);
+		return;
+	}
+
+	if (!palette && srcX >= 0 && srcX + copyW <= src->w &&
+	    ((psm == GU_PSM_5650 && src->format == PSPPixelFormat::convertToScummvmPixelFormat(PSPPixelFormat::Type_5650)) ||
+	     (psm == GU_PSM_5551 && src->format == PSPPixelFormat::convertToScummvmPixelFormat(PSPPixelFormat::Type_5551)))) {
+		uint16 *pixels = static_cast<uint16 *>(dst);
+		for (int32 row = 0; row < copyH; ++row) {
+			const int32 sy = CLIP<int32>(srcY + row, 0, src->h - 1);
+			memcpy(pixels + row * dstStride, src->getBasePtr(srcX, sy), copyW * sizeof(uint16));
+		}
 		return;
 	}
 
@@ -597,7 +620,7 @@ void pspGuSetInjectAllocFail(bool enable) {
 }
 #endif
 
-uint32 pspGuReclaimIdleResources(uint32 minBytes) {
+static uint32 reclaimIdleResources(uint32 minBytes, const PspGuBitmap *excluded) {
 	PspGuSession *sess = s_activeDriver ? s_activeDriver->getSession() : nullptr;
 	if (sess && sess->isActive() && sess->isFrameOpen()) {
 		sess->flushSceneSegment();
@@ -607,25 +630,37 @@ uint32 pspGuReclaimIdleResources(uint32 minBytes) {
 		sceGuSync(0, 0);
 	}
 	const uint32 frameSeq = s_activeDriver ? s_activeDriver->getFrameSeq() : 0x7FFFFFFFu;
-	const uint32 reclaimed = PspGuBitmap::reclaimIdleAlphaMasks(frameSeq, minBytes);
+	uint32 reclaimed = PspGuBitmap::reclaimIdleAlphaMasks(frameSeq, minBytes, excluded);
+	if (minBytes == 0 || reclaimed < minBytes) {
+		const uint32 remain = (minBytes > reclaimed) ? (minBytes - reclaimed) : 0;
+		reclaimed += PspGuActorRenderer::reclaimIdleModelBatches(frameSeq, remain);
+	}
 	if (reclaimed > 0) {
 		s_evictionCount++;
 	}
 	return reclaimed;
 }
 
-void *pspGuAllocAlignedWithRetry(uint32 alignment, uint32 size) {
+uint32 pspGuReclaimIdleResources(uint32 minBytes) {
+	return reclaimIdleResources(minBytes, nullptr);
+}
+
+void *pspGuAllocAlignedWithRetry(uint32 alignment, uint32 size, const PspGuBitmap *excluded) {
 	if (size == 0) {
 		return nullptr;
 	}
 	void *ptr = nullptr;
 #ifdef STARK_PSP_DIAGNOSTICS
-	if (!s_injectAllocFail) {
+	const bool failFirstAttempt = s_allocsBeforeFailure == 0;
+	if (!s_injectAllocFail && !failFirstAttempt) {
 		ptr = memalign(alignment, size);
 	}
+	if (s_allocsBeforeFailure >= 0) {
+		--s_allocsBeforeFailure;
+	}
 	if (!ptr) {
-		pspGuReclaimIdleResources(size);
-		if (!s_injectAllocFail) {
+		reclaimIdleResources(size, excluded);
+		if (!s_injectAllocFail && !(failFirstAttempt && s_injectRetryFail)) {
 			ptr = memalign(alignment, size);
 		}
 		if (s_injectAllocFail) {
@@ -635,7 +670,7 @@ void *pspGuAllocAlignedWithRetry(uint32 alignment, uint32 size) {
 #else
 	ptr = memalign(alignment, size);
 	if (!ptr) {
-		pspGuReclaimIdleResources(size);
+		reclaimIdleResources(size, excluded);
 		ptr = memalign(alignment, size);
 	}
 #endif
@@ -679,6 +714,7 @@ PspGuDriver::PspGuDriver() :
 }
 
 PspGuDriver::~PspGuDriver() {
+	PspGuActorRenderer::clearAllSharedBatches();
 	if (s_activeDriver == this) {
 		s_activeDriver = nullptr;
 	}
@@ -1632,6 +1668,8 @@ bool PspGuDriver::verifyStep06MemoryAndPerfContracts(uint32 *readbackBuf, uint32
 	bool listSplitPass = false;
 	bool oomRecoverPass = false;
 	bool oomPreservePass = false;
+	bool changingAlphaPass = false;
+	bool fadeRetryPass = false;
 
 	// 1. GU_PSM_4444 large translucent quantization vs <=32K sharp RGBA8888 + T8 fade
 	{
@@ -1768,6 +1806,58 @@ bool PspGuDriver::verifyStep06MemoryAndPerfContracts(uint32 *readbackBuf, uint32
 		s2.free();
 	}
 
+	{
+		Graphics::Surface frame;
+		frame.create(640, 240, getRGBAPixelFormat());
+		if (frame.getPixels()) {
+			frame.fillRect(Common::Rect(640, 240), 0xFF0000FF);
+			PspGuBitmap bitmap(&frame);
+			PspGuSurfaceRenderer renderer(this);
+			const Common::Rect patch(492, 40, 530, 80);
+			changingAlphaPass = bitmap.getTileCount() == 2 && bitmap.getTile(0).psm == GU_PSM_5650;
+			const uint32 patchColors[] = {0, 0x88000088};
+			for (uint32 patchColor : patchColors) {
+				frame.fillRect(patch, patchColor);
+				bitmap.update(&frame);
+				setScreenViewport(false);
+				clearScreen();
+				renderer.fill(Color(0, 0, 255, 255), Common::Point(0, 0), 640, 240);
+				renderer.render(&bitmap, Common::Point(0, 0));
+				const bool readOk = _session->readSceneRectToRam(0, 0, 320, 240, readbackBuf, readbackStride);
+				changingAlphaPass &= readOk;
+				if (readOk) {
+					// The patch straddles the tile seam at logical x=510.
+					for (int x = 254; x <= 255; ++x) {
+						const uint32 pixel = readbackBuf[30 * readbackStride + x];
+						const int red = pixel & 0xFF;
+						const int blue = (pixel >> 16) & 0xFF;
+						changingAlphaPass &= patchColor ? (red >= 110 && red <= 155 && blue >= 100 && blue <= 145)
+						                               : (red <= 8 && blue >= 245);
+					}
+				}
+			}
+
+			PspGuBitmap multiTile(&frame);
+			PspGuBitmap idle(&frame);
+			const bool idleReady = idle.ensureAlphaMasks();
+			s_allocsBeforeFailure = 1;
+			const bool retryOk = multiTile.ensureAlphaMasks();
+			fadeRetryPass = idleReady && retryOk && s_allocsBeforeFailure == -1 &&
+			                multiTile.getTileCount() == 2 && multiTile.getTile(0).alphaMask &&
+			                multiTile.getTile(1).alphaMask && !idle.getTile(0).alphaMask;
+			multiTile.releaseAlphaMasks();
+			s_allocsBeforeFailure = 1;
+			s_injectRetryFail = true;
+			const bool exhausted = !multiTile.ensureAlphaMasks();
+			s_injectRetryFail = false;
+			fadeRetryPass &= exhausted && s_allocsBeforeFailure == -1 &&
+			                 multiTile.getTileCount() == 2 && multiTile.getTile(0).alphaMask &&
+			                 !multiTile.getTile(1).alphaMask;
+			s_allocsBeforeFailure = -1;
+		}
+		frame.free();
+	}
+
 	const bool zeroLeakPass = (s_liveBitmapBytes == liveBmpBefore) &&
 	                          (s_liveTextureBytes == liveTexBefore) &&
 	                          (s_liveAuxBytes == liveAuxBefore);
@@ -1779,7 +1869,7 @@ bool PspGuDriver::verifyStep06MemoryAndPerfContracts(uint32 *readbackBuf, uint32
 	_session->submitFrame(false);
 	_session->waitFrame();
 
-	debug("[STARK-PSP-STEP06] contracts: psm4444=%s hitMask=%s listSplit=%s oomEvict=%s oomPreserve=%s zeroLeak=%s "
+	debug("[STARK-PSP-STEP06] contracts: psm4444=%s hitMask=%s listSplit=%s oomEvict=%s oomPreserve=%s zeroLeak=%s changingAlpha=%s fadeRetry=%s "
 	      "sysFree=%u maxBlk=%u",
 	      psm4444Pass ? "OK" : "FAIL",
 	      hitMaskCompactPass ? "OK" : "FAIL",
@@ -1787,10 +1877,13 @@ bool PspGuDriver::verifyStep06MemoryAndPerfContracts(uint32 *readbackBuf, uint32
 	      oomRecoverPass ? "OK" : "FAIL",
 	      oomPreservePass ? "OK" : "FAIL",
 	      zeroLeakPass ? "OK" : "FAIL",
+	      changingAlphaPass ? "OK" : "FAIL",
+	      fadeRetryPass ? "OK" : "FAIL",
 	      (uint32)sceKernelTotalFreeMemSize(),
 	      (uint32)sceKernelMaxFreeMemSize());
 
-	return psm4444Pass && hitMaskCompactPass && listSplitPass && oomRecoverPass && oomPreservePass && zeroLeakPass;
+	return psm4444Pass && hitMaskCompactPass && listSplitPass && oomRecoverPass && oomPreservePass &&
+	       zeroLeakPass && changingAlphaPass && fadeRetryPass;
 }
 
 void PspGuDriver::verifyStartupContracts() {
@@ -2229,7 +2322,31 @@ void PspGuDriver::flipBuffer() {
 		}
 	}
 #endif
+#ifdef STARK_PSP_TRANSITION_DIAGNOSTICS
+	if ((_frameSeq % 120) == 0) {
+		const struct mallinfo mi = mallinfo();
+		PspDebugTrace(false, "[STARK-MEM] frame=%u uord=%u arena=%u ford=%u bmp=%u tex=%u aux=%u ext=%u sysFree=%u sysMax=%u\n",
+		              _frameSeq, (uint)mi.uordblks, (uint)mi.arena, (uint)mi.fordblks,
+		              s_liveBitmapBytes, s_liveTextureBytes, s_liveAuxBytes, s_externalAuxBytes,
+		              (uint)sceKernelTotalFreeMemSize(), (uint)sceKernelMaxFreeMemSize());
+	}
+#endif
 	_frameSeq++;
+}
+
+void PspGuDriver::finishOffscreenRender() {
+	_clearRequested = false;
+	if (_session && _sessionReady && _session->isActive()) {
+		_session->releaseIdleRenderLock();
+		PspGuBitmap::reclaimIdleAlphaMasks(_frameSeq, 0, nullptr);
+	}
+#ifdef STARK_PSP_TRANSITION_DIAGNOSTICS
+	const struct mallinfo mi = mallinfo();
+	PspDebugTrace(false, "[STARK-PAUSE] frame=%u uord=%u arena=%u ford=%u bmp=%u tex=%u aux=%u sysFree=%u sysMax=%u\n",
+	              _frameSeq, (uint)mi.uordblks, (uint)mi.arena, (uint)mi.fordblks,
+	              s_liveBitmapBytes, s_liveTextureBytes, s_liveAuxBytes,
+	              (uint)sceKernelTotalFreeMemSize(), (uint)sceKernelMaxFreeMemSize());
+#endif
 }
 
 bool PspGuDriver::ensureSubmissionCapacity(uint32 listBytes, uint32 vertexBytes, bool mode3D) {
@@ -2382,26 +2499,30 @@ Graphics::Surface *PspGuDriver::getViewportScreenshot(uint w, uint h) const {
 	const int32 rw = _rtViewport.width();
 	const int32 rh = _rtViewport.height();
 
-	if (rw > 0 && rh > 0) {
+	if (rw > 0 && rh > 0 && w > 0 && h > 0) {
 		const int32 copyX = rx & ~3;
 		const int32 copyW = ((rx + rw + 3) & ~3) - copyX;
 		const int32 dstStride = (copyW + 15) & ~15;
 		uint32 *stage = static_cast<uint32 *>(memalign(64, (size_t)dstStride * (size_t)rh * sizeof(uint32)));
 		if (stage && _session->readSceneRectToRam(copyX, ry, copyW, rh, stage, dstStride)) {
-			Graphics::Surface tmp;
-			tmp.create((uint)rw, (uint)rh, getRGBAPixelFormat());
-			if (tmp.getPixels()) {
+			// Downsample directly from stage into result without a temporary full-size surface.
+			result = new Graphics::Surface();
+			result->create(w, h, getRGBAPixelFormat());
+			if (result->getPixels()) {
 				const int32 xSkip = rx - copyX;
-				for (int32 y = 0; y < rh; ++y) {
-					const uint32 *srcRow = stage + y * dstStride + xSkip;
-					uint32 *dstRow = static_cast<uint32 *>(tmp.getBasePtr(0, y));
-					for (int32 x = 0; x < rw; ++x) {
-						dstRow[x] = srcRow[x] | 0xFF000000u;
+				for (uint dy = 0; dy < h; ++dy) {
+					const int32 sy = (int32)(((uint64)dy * (uint64)rh) / h);
+					const uint32 *srcRow = stage + sy * dstStride + xSkip;
+					uint32 *dstRow = static_cast<uint32 *>(result->getBasePtr(0, dy));
+					for (uint dx = 0; dx < w; ++dx) {
+						const int32 sx = (int32)(((uint64)dx * (uint64)rw) / w);
+						dstRow[dx] = srcRow[sx] | 0xFF000000u;
 					}
 				}
-				result = tmp.scale(w, h, false);
+			} else {
+				delete result;
+				result = nullptr;
 			}
-			tmp.free();
 		}
 		free(stage);
 	}

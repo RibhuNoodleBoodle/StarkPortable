@@ -371,6 +371,62 @@ void YUVToRGBManager::convert420(Graphics::Surface *dst, YUVToRGBManager::Lumina
 		convertYUV420ToRGB<uint32>((byte *)dst->getPixels(), dst->pitch, lookup, ySrc, uSrc, vSrc, yWidth, yHeight, yPitch, uvPitch);
 }
 
+template<typename PixelInt>
+void convertYUV420HalfToRGB(byte *dstPtr, int dstPitch, const YUVToRGBLookup *lookup, const byte *ySrc, const byte *uSrc, const byte *vSrc, int yWidth, int yHeight, int yPitch, int uvPitch) {
+	int halfHeight = yHeight >> 1;
+	int halfWidth = yWidth >> 1;
+
+	const int16 *Cr_r_tab = lookup->getColorTable();
+	const int16 *Cr_g_tab = Cr_r_tab + 256;
+	const int16 *Cb_g_tab = Cr_g_tab + 256;
+	const int16 *Cb_b_tab = Cb_g_tab + 256;
+	const byte *clipTable = lookup->getClipTable();
+
+	const byte r_shift = lookup->getFormat().rShift;
+	const byte g_shift = lookup->getFormat().gShift;
+	const byte b_shift = lookup->getFormat().bShift;
+	const PixelInt a_mask = (0xFF >> lookup->getFormat().aLoss) << lookup->getFormat().aShift;
+
+	for (int h = 0; h < halfHeight; h++) {
+		const byte *yRow0 = ySrc;
+		const byte *yRow1 = ySrc + yPitch;
+		PixelInt *dstRow = (PixelInt *)dstPtr;
+
+		for (int w = 0; w < halfWidth; w++) {
+			const byte *L;
+			const int16 cr_r  = Cr_r_tab[vSrc[w]];
+			const int16 crb_g = Cr_g_tab[vSrc[w]] + Cb_g_tab[uSrc[w]];
+			const int16 cb_b  = Cb_b_tab[uSrc[w]];
+
+			const uint yAvg = ((uint)yRow0[0] + (uint)yRow0[1] + (uint)yRow1[0] + (uint)yRow1[1] + 2u) >> 2;
+			PUT_PIXEL(yAvg, dstRow + w);
+			yRow0 += 2;
+			yRow1 += 2;
+		}
+
+		dstPtr += dstPitch;
+		ySrc += (yPitch << 1);
+		uSrc += uvPitch;
+		vSrc += uvPitch;
+	}
+}
+
+void YUVToRGBManager::convert420Half(Graphics::Surface *dst, YUVToRGBManager::LuminanceScale scale, const byte *ySrc, const byte *uSrc, const byte *vSrc, int yWidth, int yHeight, int yPitch, int uvPitch) {
+	assert(dst && dst->getPixels());
+	assert(dst->format.bytesPerPixel == 2 || dst->format.bytesPerPixel == 4);
+	assert(ySrc && uSrc && vSrc);
+	assert((yWidth & 1) == 0);
+	assert((yHeight & 1) == 0);
+	assert(dst->w >= (yWidth >> 1) && dst->h >= (yHeight >> 1));
+
+	const YUVToRGBLookup *lookup = getLookup(dst->format, scale);
+
+	if (dst->format.bytesPerPixel == 2)
+		convertYUV420HalfToRGB<uint16>((byte *)dst->getPixels(), dst->pitch, lookup, ySrc, uSrc, vSrc, yWidth, yHeight, yPitch, uvPitch);
+	else
+		convertYUV420HalfToRGB<uint32>((byte *)dst->getPixels(), dst->pitch, lookup, ySrc, uSrc, vSrc, yWidth, yHeight, yPitch, uvPitch);
+}
+
 #define PUT_PIXELA(s, a, d) \
 	L = &clipTable[(s)]; \
 	*((PixelInt *)(d)) = ((L[cr_r] << r_shift) | (L[crb_g] << g_shift) | (L[cb_b] << b_shift) | ((a >> a_loss) << a_shift))

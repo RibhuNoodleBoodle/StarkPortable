@@ -130,12 +130,12 @@ Common::Array<PspGuBitmap *> &getLiveBitmapsRegistry() {
 
 } // namespace
 
-uint32 PspGuBitmap::reclaimIdleAlphaMasks(uint32 currentFrameSeq, uint32 minBytes) {
+uint32 PspGuBitmap::reclaimIdleAlphaMasks(uint32 currentFrameSeq, uint32 minBytes, const PspGuBitmap *excluded) {
 	Common::Array<PspGuBitmap *> &reg = getLiveBitmapsRegistry();
 	uint32 reclaimed = 0;
 	for (uint32 i = 0; i < reg.size(); ++i) {
 		PspGuBitmap *bmp = reg[i];
-		if (!bmp) {
+		if (!bmp || bmp == excluded) {
 			continue;
 		}
 		if (bmp->_lastDrawnFrameSeq == 0 || bmp->_lastDrawnFrameSeq + 2 < currentFrameSeq) {
@@ -224,21 +224,7 @@ void PspGuBitmap::update(const Graphics::Surface *surface, const byte *palette) 
 
 	const uint32 newW = (uint32)surface->w;
 	const uint32 newH = (uint32)surface->h;
-	int targetPsm;
-	if (_width == newW && _height == newH && !_tiles.empty() && _tiles[0].psm == GU_PSM_5650 &&
-	    !palette && newW == 640 && newH >= 180 && surface->format == Driver::getRGBAPixelFormat()) {
-		// Full-width opaque video/background updates keep 5650 without scanning every pixel for alpha.
-		const uint32 tl = *(const uint32 *)surface->getBasePtr(0, 0);
-		const uint32 mid = *(const uint32 *)surface->getBasePtr(newW >> 1, newH >> 1);
-		const uint32 br = *(const uint32 *)surface->getBasePtr(newW - 1, newH - 1);
-		if (((tl & mid & br) & 0xFF000000u) == 0xFF000000u) {
-			targetPsm = GU_PSM_5650;
-		} else {
-			targetPsm = pspGuClassifySurfacePsm(surface, palette);
-		}
-	} else {
-		targetPsm = pspGuClassifySurfacePsm(surface, palette);
-	}
+	const int targetPsm = pspGuClassifySurfacePsm(surface, palette);
 	const uint32 bpp = (targetPsm == GU_PSM_8888) ? 4 : 2;
 
 	Common::Array<AxisChunk> xChunks;
@@ -384,7 +370,7 @@ bool PspGuBitmap::ensureAlphaMasks() const {
 		}
 		if (!t.alphaMask) {
 			const uint32 sz = (uint32)t.stride * (uint32)t.texH;
-			t.alphaMask = static_cast<uint8 *>(pspGuAllocAlignedWithRetry(64, sz));
+			t.alphaMask = static_cast<uint8 *>(pspGuAllocAlignedWithRetry(64, sz, this));
 			if (!t.alphaMask) {
 				return false;
 			}

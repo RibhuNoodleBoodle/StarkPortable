@@ -467,6 +467,9 @@ float Walk::getAngularSpeed() const {
 
 float Walk::computeDistancePerGameLoop() const {
 	Resources::Anim *anim = _item->getAnim();
+	if (!anim) {
+		return 0.0f;
+	}
 	float distancePerGameloop = anim->getMovementSpeed() * StarkGlobal->getMillisecondsPerGameloop() / 1000.f;
 
 	return distancePerGameloop;
