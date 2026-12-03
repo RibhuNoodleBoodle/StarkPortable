@@ -330,17 +330,19 @@ void OptionsDialog::build() {
 			}
 		}
 
-		_renderModePopUp->setSelected(0);
+		if (_renderModePopUp) {
+			_renderModePopUp->setSelected(0);
 
-		if (ConfMan.hasKey("render_mode", _domain)) {
-			const Common::RenderModeDescription *p = Common::g_renderModes;
-			const Common::RenderMode renderMode = Common::parseRenderMode(ConfMan.get("render_mode", _domain));
-			int sel = 0;
-			for (; p->code; ++p) {
-				if (renderMode == p->id)
-					sel = p->id;
+			if (ConfMan.hasKey("render_mode", _domain)) {
+				const Common::RenderModeDescription *p = Common::g_renderModes;
+				const Common::RenderMode renderMode = Common::parseRenderMode(ConfMan.get("render_mode", _domain));
+				int sel = 0;
+				for (; p->code; ++p) {
+					if (renderMode == p->id)
+						sel = p->id;
+				}
+				_renderModePopUp->setSelectedTag(sel);
 			}
-			_renderModePopUp->setSelectedTag(sel);
 		}
 
 		if (g_system->hasFeature(OSystem::kFeatureRotationMode)) {
@@ -669,7 +671,7 @@ void OptionsDialog::apply() {
 					graphicsModeChanged = true;
 			}
 
-			if ((int32)_renderModePopUp->getSelectedTag() >= 0) {
+			if (_renderModePopUp && (int32)_renderModePopUp->getSelectedTag() >= 0) {
 				Common::String renderModeCode = Common::getRenderModeCode((Common::RenderMode)_renderModePopUp->getSelectedTag());
 				if (_renderModePopUp->getSelectedTag() == 0 || ConfMan.get("render_mode", _domain) != renderModeCode) {
 					ConfMan.set("render_mode", renderModeCode, _domain);
@@ -1267,8 +1269,10 @@ void OptionsDialog::setGraphicSettingsState(bool enabled) {
 
 	_gfxPopUpDesc->setEnabled(enabled);
 	_gfxPopUp->setEnabled(enabled);
-	_renderModePopUpDesc->setEnabled(enabled);
-	_renderModePopUp->setEnabled(enabled);
+	if (_renderModePopUp) {
+		_renderModePopUpDesc->setEnabled(enabled);
+		_renderModePopUp->setEnabled(enabled);
+	}
 	if (_rotationModePopUp) {
 		_rotationModePopUpDesc->setEnabled(enabled);
 		_rotationModePopUp->setEnabled(enabled);
@@ -1619,20 +1623,21 @@ void OptionsDialog::addGraphicControls(GuiObject *boss, const Common::String &pr
 		gm++;
 	}
 
-	// RenderMode popup
+	// RenderMode popup (only shown when non-default render modes exist)
 	bool renderingTypeDefined = _guioptions.contains(GUIO_RENDER_PREFIX);
-
-	_renderModePopUpDesc = new StaticTextWidget(boss, prefix + "grRenderPopupDesc", _("Render mode:"), _("Special dithering modes supported by some games"));
-	if (ConfMan.isKeyTemporary("render_mode"))
-		_renderModePopUpDesc->setFontColor(ThemeEngine::FontColor::kFontColorOverride);
-	_renderModePopUp = new PopUpWidget(boss, prefix + "grRenderPopup", _("Special dithering modes supported by some games"));
-	_renderModePopUp->appendEntry(_("<default>"), Common::kRenderDefault);
-	_renderModePopUp->appendEntry(Common::U32String());
-	const Common::RenderModeDescription *rm = Common::g_renderModes;
-	for (; rm->code; ++rm) {
-		Common::String renderGuiOption = Common::renderMode2GUIO(rm->id);
-		if ((_domain == Common::ConfigManager::kApplicationDomain) || (_domain != Common::ConfigManager::kApplicationDomain && renderingTypeDefined && _guioptions.contains(renderGuiOption)))
-			_renderModePopUp->appendEntry(_c(rm->description, context), rm->id);
+	if (Common::g_renderModes[0].code && ((_domain == Common::ConfigManager::kApplicationDomain) || renderingTypeDefined)) {
+		_renderModePopUpDesc = new StaticTextWidget(boss, prefix + "grRenderPopupDesc", _("Render mode:"), _("Special dithering modes supported by some games"));
+		if (ConfMan.isKeyTemporary("render_mode"))
+			_renderModePopUpDesc->setFontColor(ThemeEngine::FontColor::kFontColorOverride);
+		_renderModePopUp = new PopUpWidget(boss, prefix + "grRenderPopup", _("Special dithering modes supported by some games"));
+		_renderModePopUp->appendEntry(_("<default>"), Common::kRenderDefault);
+		_renderModePopUp->appendEntry(Common::U32String());
+		const Common::RenderModeDescription *rm = Common::g_renderModes;
+		for (; rm->code; ++rm) {
+			Common::String renderGuiOption = Common::renderMode2GUIO(rm->id);
+			if ((_domain == Common::ConfigManager::kApplicationDomain) || (_domain != Common::ConfigManager::kApplicationDomain && renderingTypeDefined && _guioptions.contains(renderGuiOption)))
+				_renderModePopUp->appendEntry(_c(rm->description, context), rm->id);
+		}
 	}
 
 	// The Stretch mode popup
@@ -2112,8 +2117,10 @@ void OptionsDialog::setupGraphicsTab() {
 	if (g_system->hasFeature(OSystem::kFeatureAspectRatioCorrection))
 		_aspectCheckbox->setVisible(true);
 
-	_renderModePopUpDesc->setVisible(true);
-	_renderModePopUp->setVisible(true);
+	if (_renderModePopUp) {
+		_renderModePopUpDesc->setVisible(true);
+		_renderModePopUp->setVisible(true);
+	}
 
 	if (g_system->hasFeature(OSystem::kFeatureScalers)) {
 		_scalerPopUpDesc->setVisible(true);

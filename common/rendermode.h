@@ -46,29 +46,7 @@ class String;
  * If you are adding an option here, do not forget to create relevant GUIO
  */
 enum RenderMode {
-	kRenderDefault = 0,
-	kRenderVGA = 1,
-	kRenderEGA = 2,
-	kRenderCGA = 3,
-	kRenderHercG = 4,
-	kRenderHercA = 5,
-	kRenderAmiga = 6,
-	kRenderFMTowns = 7,
-	kRenderPC98_256c = 8,
-	kRenderPC98_16c = 9,
-	kRenderApple2GS = 10,
-	kRenderAtariST = 11,
-	kRenderMacintosh = 12,
-	kRenderMacintoshBW = 13,
-	kRenderCGAComp = 14,
-	kRenderCGA_BW = 15,
-	kRenderCPC = 16,
-	kRenderZX = 17,
-	kRenderC64 = 18,
-	kRenderVGAGrey = 19,
-	kRenderPC98_8c = 20,
-	kRenderWin256c = 21,
-	kRenderWin16c = 22
+	kRenderDefault = 0
 };
 
 struct RenderModeDescription {
