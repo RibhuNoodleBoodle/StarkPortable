@@ -54,10 +54,10 @@ void PspDebugTrace(bool alsoToScreen, const char *format, ...) {
 	va_end(opt);
 
 	if (firstWriteToFile) {
-		fd = fopen("SCUMMTRACE.TXT", "wb");		// erase the file the first time we write
+		fd = fopen("RESIDUALTRACE.txt", "wb");		// erase the file the first time we write
 		firstWriteToFile = false;
 	} else {
-		fd = fopen("SCUMMTRACE.TXT", "ab");
+		fd = fopen("RESIDUALTRACE.txt", "ab");
 	}
 
 	if (fd == 0)
