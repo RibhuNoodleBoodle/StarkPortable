@@ -49,6 +49,10 @@ namespace {
 const uint32 kMaxBatchVertices = 4096;
 const uint32 kMaxBatchIndices = 49140; // multiple of 3 (16380 triangles)
 
+inline float sanitizeFiniteFloat(float v, float fallback = 0.0f) {
+	return isfinite(v) ? v : fallback;
+}
+
 inline bool isVertRigid(const VertNode *v) {
 	return (v->_bone1 == v->_bone2) || (v->_boneWeight >= 0.9999f) || (v->_boneWeight <= 0.0001f);
 }
@@ -121,31 +125,46 @@ SharedModelBatches *buildSharedModelBatches(const Model *model) {
 			continue;
 		}
 		const uint32 triCount = face->vertexIndices.size() / 3;
+		const Material *mat = mats[face->materialId];
+		const bool hasMatTexture = mat && (!mat->texture.empty() || mat->name == "face" || mat->name == "faceEmma");
 
-		float minU = 0.0f, maxU = 0.0f;
-		bool hasU = false;
-		for (uint32 vi = 0; vi < face->vertexIndices.size(); ++vi) {
-			const uint32 idx = face->vertexIndices[vi];
-			if (idx >= srcVerts.size()) {
-				continue;
+		bool foldU = true;
+		if (hasMatTexture) {
+			float minU = 0.0f, maxU = 0.0f;
+			bool hasU = false;
+			for (uint32 vi = 0; vi < face->vertexIndices.size(); ++vi) {
+				const uint32 idx = face->vertexIndices[vi];
+				if (idx >= srcVerts.size()) {
+					continue;
+				}
+				const float texS = sanitizeFiniteFloat(srcVerts[idx]->_texS);
+				const float negU = -texS;
+				if (!hasU) {
+					minU = maxU = negU;
+					hasU = true;
+				} else {
+					if (negU < minU) minU = negU;
+					if (negU > maxU) maxU = negU;
+				}
 			}
-			const float negU = -srcVerts[idx]->_texS;
-			if (!hasU) {
-				minU = maxU = negU;
-				hasU = true;
-			} else {
-				if (negU < minU) minU = negU;
-				if (negU > maxU) maxU = negU;
+			foldU = !hasU || (minU >= -1.0f && maxU <= 1.0f);
+			if (!foldU && !warnedUvRange) {
+				warning("PspGuActorRenderer: actor UV u outside [-1,1] (min=%.3f max=%.3f); using GU_REPEAT", minU, maxU);
+				warnedUvRange = true;
 			}
 		}
-		const bool foldU = !hasU || (minU >= -1.0f && maxU <= 1.0f);
-		if (!foldU && !warnedUvRange) {
-			warning("PspGuActorRenderer: actor UV u outside [-1,1] (min=%.3f max=%.3f); using GU_REPEAT", minU, maxU);
-			warnedUvRange = true;
-		}
-		auto mapActorU = [foldU](float texS) -> float {
+		auto mapActorU = [hasMatTexture, foldU](float texS) -> float {
+			if (!hasMatTexture || !isfinite(texS)) {
+				return 0.0f;
+			}
 			const float negU = -texS;
 			return foldU ? fabsf(fmodf(negU, 2.0f)) : negU;
+		};
+		auto mapActorV = [hasMatTexture](float texT) -> float {
+			if (!hasMatTexture || !isfinite(texT)) {
+				return 0.0f;
+			}
+			return texT;
 		};
 
 		// Accumulate rigid batches (<=8 bones/batch) and seam triangles for this face
@@ -196,7 +215,7 @@ SharedModelBatches *buildSharedModelBatches(const Model *model) {
 					}
 					const Math::Vector3d &p = getRigidVertPos(vn);
 					dst[weightFloats + 0] = mapActorU(vn->_texS);
-					dst[weightFloats + 1] = vn->_texT;
+					dst[weightFloats + 1] = mapActorV(vn->_texT);
 					dst[weightFloats + 2] = vn->_normal.x();
 					dst[weightFloats + 3] = vn->_normal.y();
 					dst[weightFloats + 4] = vn->_normal.z();
@@ -362,7 +381,7 @@ SharedModelBatches *buildSharedModelBatches(const Model *model) {
 						sv.pos2[0] = vn->_pos2.x(); sv.pos2[1] = vn->_pos2.y(); sv.pos2[2] = vn->_pos2.z();
 						sv.normal[0] = vn->_normal.x(); sv.normal[1] = vn->_normal.y(); sv.normal[2] = vn->_normal.z();
 						sv.u = mapActorU(vn->_texS);
-						sv.v = vn->_texT;
+						sv.v = mapActorV(vn->_texT);
 						sv.bone1 = (uint16)vn->_bone1;
 						sv.bone2 = (uint16)vn->_bone2;
 						sv.weight = vn->_boneWeight;
@@ -531,9 +550,16 @@ void PspGuActorRenderer::render(const Math::Vector3d &position, float direction,
 	Common::Array<Math::Matrix4> boneMats;
 	boneMats.resize(bones.size());
 	for (uint32 i = 0; i < bones.size(); ++i) {
-		Math::Matrix4 m = bones[i]->_animRot.toMatrix();
-		m.setPosition(bones[i]->_animPos);
-		boneMats[i] = m;
+		const Math::Quaternion &rot = bones[i]->_animRot;
+		const Math::Vector3d &pos = bones[i]->_animPos;
+		if (!isfinite(rot.x()) || !isfinite(rot.y()) || !isfinite(rot.z()) || !isfinite(rot.w()) ||
+		    !isfinite(pos.x()) || !isfinite(pos.y()) || !isfinite(pos.z())) {
+			boneMats[i].setToIdentity();
+		} else {
+			Math::Matrix4 m = rot.toMatrix();
+			m.setPosition(pos);
+			boneMats[i] = m;
+		}
 	}
 
 	const bool hwLights = pspGuCanUseHardwareLights(lights);

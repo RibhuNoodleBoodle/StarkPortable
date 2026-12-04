@@ -550,7 +550,7 @@ void PspGuSession::freeBuffers() {
 		_auxDisplayList = 0;
 	}
 	if (_vertexArena) {
-		free(_vertexArena);
+		free(CACHED(_vertexArena));
 		_vertexArena = 0;
 	}
 	_vertexOffset = 0;
@@ -793,7 +793,7 @@ bool PspGuSession::flushSceneSegment() {
 		return false;
 	}
 	if (_vertexOffset > 0 && _vertexArena) {
-		flushDataRange(_vertexArena, _vertexOffset);
+		asm volatile ("sync" ::: "memory");
 	}
 	const uint32 listBytes = getDisplayListBytesUsed();
 	_stats.lastListBytes = listBytes;
@@ -921,7 +921,7 @@ void *PspGuSession::allocVertices(uint32 bytes, uint32 alignment) {
 	if (alignedOffset > kVertexArenaSize || bytes > kVertexArenaSize - alignedOffset) {
 		return 0;
 	}
-	void *ptr = _vertexArena + alignedOffset;
+	void *ptr = (uint8 *)UNCACHED(_vertexArena) + alignedOffset;
 	_vertexOffset = alignedOffset + bytes;
 	_stats.lastVertexBytes = _vertexOffset;
 	if (_vertexOffset > _stats.peakVertexBytes) {
@@ -932,6 +932,10 @@ void *PspGuSession::allocVertices(uint32 bytes, uint32 alignment) {
 
 void PspGuSession::flushDataRange(const void *ptr, uint32 bytes) const {
 	if (!ptr || bytes == 0) {
+		return;
+	}
+	if (((uintptr)ptr & 0x40000000u) != 0) {
+		asm volatile ("sync" ::: "memory");
 		return;
 	}
 	const uintptr start = (uintptr)ptr & ~(uintptr)63;

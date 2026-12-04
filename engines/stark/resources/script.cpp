@@ -38,6 +38,10 @@
 
 #include "engines/stark/tools/decompiler.h"
 
+#if defined(__PSP__) && defined(STARK_PSP_TRANSITION_DIAGNOSTICS)
+#include "backends/platform/psp/trace.h"
+#endif
+
 namespace Stark {
 namespace Resources {
 
@@ -214,6 +218,9 @@ void Script::updateSuspended() {
 			if (!StarkDialogPlayer->isRunning()) {
 				// Resume the script execution if the dialog is complete
 				_suspendingResource = nullptr;
+#if defined(__PSP__) && defined(STARK_PSP_TRANSITION_DIAGNOSTICS)
+				PspDebugTrace(false, "[STARK-SCRIPT] dialog-end script='%s'\n", getName().c_str());
+#endif
 			}
 			break;
 		}

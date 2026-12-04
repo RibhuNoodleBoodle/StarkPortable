@@ -64,6 +64,10 @@
 
 #include "common/random.h"
 
+#if defined(__PSP__) && defined(STARK_PSP_TRANSITION_DIAGNOSTICS)
+#include "backends/platform/psp/trace.h"
+#endif
+
 namespace Stark {
 namespace Resources {
 
@@ -580,6 +584,12 @@ Command *Command::opItemLookAt(Script *script, const ResourceReference &itemRef,
 Command *Command::opItemEnable(const ResourceReference &itemRef, int32 enable) {
 	Item *item = itemRef.resolve<Item>();
 
+#if defined(__PSP__) && defined(STARK_PSP_TRANSITION_DIAGNOSTICS)
+	if (item && item->getSubType() == Item::kItemModel) {
+		PspDebugTrace(false, "[STARK-SCRIPT] model-enable item='%s' enable=%d\n", item->getName().c_str(), (int)enable);
+	}
+#endif
+
 	bool previousState = item->isEnabled();
 
 	switch (enable) {
@@ -784,6 +794,12 @@ Command *Command::opPlayAnimScriptItem(Script *script, const ResourceReference &
 	Anim *anim = animScriptItem->findParent<Anim>();
 	Item *item = animScriptItem->findParent<Item>();
 	ItemVisual *sceneItem = item->getSceneInstance();
+
+#if defined(__PSP__) && defined(STARK_PSP_TRANSITION_DIAGNOSTICS)
+	PspDebugTrace(false, "[STARK-SCRIPT] anim-script item='%s' step=%u\n",
+	              item ? item->getName().c_str() : "?",
+	              animScriptItem ? (uint)animScriptItem->getIndex() : 0u);
+#endif
 
 	sceneItem->playActionAnim(anim);
 	animScript->goToScriptItem(animScriptItem);

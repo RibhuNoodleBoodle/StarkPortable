@@ -27,6 +27,7 @@
 #include "engines/stark/gfx/pspgutexture.h"
 
 #include <malloc.h>
+#include <math.h>
 #include <string.h>
 #include <pspgu.h>
 #include <pspgum.h>
@@ -41,7 +42,7 @@ namespace Gfx {
 
 namespace {
 
-const uint32 kMaxBatchVertices = 65535;
+const uint32 kMaxBatchVertices = 4096;
 const uint32 kMaxBatchIndices = 49140; // multiple of 3 (16380 triangles)
 
 } // namespace
@@ -50,20 +51,12 @@ PspGuPropRenderer::PspGuPropRenderer(PspGuDriver *gfx) :
 		VisualProp(),
 		_gfx(gfx),
 		_cachedModel(nullptr),
-		_cpuLitScratch(nullptr),
-		_cpuLitScratchCap(0),
 		_lastDrawnFrameSeq(0) {
 }
 
 PspGuPropRenderer::~PspGuPropRenderer() {
 	PspGuDriver::ensureResourceSafeToModify(_lastDrawnFrameSeq);
 	clearBatches();
-	if (_cpuLitScratch) {
-		pspGuTrackAuxBytes(-(int32)(_cpuLitScratchCap * sizeof(PropVertexCpuLit)));
-		free(_cpuLitScratch);
-		_cpuLitScratch = nullptr;
-		_cpuLitScratchCap = 0;
-	}
 }
 
 void PspGuPropRenderer::clearBatches() {
@@ -201,8 +194,13 @@ void PspGuPropRenderer::buildBatches() {
 					remapIdx[srcIdx] = dstIdx;
 					const Formats::BiffMesh::Vertex &sv = srcVerts[srcIdx];
 					PropVertexHW pv;
-					pv.u = mat.doubleSided ? sv.texturePosition.x() : (1.0f - sv.texturePosition.x());
-					pv.v = 1.0f - sv.texturePosition.y();
+					if (mat.texture.empty() || !isfinite(sv.texturePosition.x()) || !isfinite(sv.texturePosition.y())) {
+						pv.u = 0.0f;
+						pv.v = 0.0f;
+					} else {
+						pv.u = mat.doubleSided ? sv.texturePosition.x() : (1.0f - sv.texturePosition.x());
+						pv.v = 1.0f - sv.texturePosition.y();
+					}
 					pv.nx = sv.normal.x();
 					pv.ny = sv.normal.y();
 					pv.nz = sv.normal.z();
@@ -235,6 +233,10 @@ void PspGuPropRenderer::render(const Math::Vector3d &position, float direction, 
 	if (!_gfx->ensureFrameBegun()) {
 		return;
 	}
+	PspGuSession *session = _gfx->getSession();
+	if (!session) {
+		return;
+	}
 
 	_gfx->set3DMode();
 
@@ -260,11 +262,12 @@ void PspGuPropRenderer::render(const Math::Vector3d &position, float direction, 
 		const Math::Vector3d baseRgb = tex ? Math::Vector3d(1.0f, 1.0f, 1.0f)
 		                                   : Math::Vector3d(mat.r, mat.g, mat.b);
 
-		const uint32 prevSplits = _gfx->getSession() ? _gfx->getSession()->getStats().sceneSegments : 0;
-		if (!_gfx->ensureSubmissionCapacity(512u, 0u, true)) {
+		const uint32 vBytes = hwLights ? 0u : (b.vertexCount * sizeof(PropVertexCpuLit));
+		const uint32 prevSplits = session->getStats().sceneSegments;
+		if (!_gfx->ensureSubmissionCapacity(512u, vBytes, true)) {
 			break;
 		}
-		if (_gfx->getSession() && _gfx->getSession()->getStats().sceneSegments != prevSplits) {
+		if (session->getStats().sceneSegments != prevSplits) {
 			pspGuLoadMatrix4(GU_PROJECTION, projection);
 			pspGuLoadMatrix4(GU_VIEW, view);
 			pspGuLoadMatrix4(GU_MODEL, model);
@@ -287,23 +290,11 @@ void PspGuPropRenderer::render(const Math::Vector3d &position, float direction, 
 		} else {
 			sceGuDisable(GU_LIGHTING);
 			pspGuDisableAllLights();
-			if (_cpuLitScratchCap < b.vertexCount) {
-				if (_cpuLitScratch) {
-					pspGuTrackAuxBytes(-(int32)(_cpuLitScratchCap * sizeof(PropVertexCpuLit)));
-					free(_cpuLitScratch);
-				}
-				_cpuLitScratchCap = b.vertexCount;
-				_cpuLitScratch = static_cast<PropVertexCpuLit *>(memalign(64, _cpuLitScratchCap * sizeof(PropVertexCpuLit)));
-				if (_cpuLitScratch) {
-					pspGuTrackAuxBytes((int32)(_cpuLitScratchCap * sizeof(PropVertexCpuLit)));
-				} else {
-					_cpuLitScratchCap = 0;
-				}
-			}
-			if (_cpuLitScratch) {
+			PropVertexCpuLit *cpuVerts = static_cast<PropVertexCpuLit *>(session->allocVertices(vBytes, 16));
+			if (cpuVerts) {
 				for (uint32 vi = 0; vi < b.vertexCount; ++vi) {
 					const PropVertexHW &sv = b.verts[vi];
-					PropVertexCpuLit &dv = _cpuLitScratch[vi];
+					PropVertexCpuLit &dv = cpuVerts[vi];
 					dv.u = sv.u;
 					dv.v = sv.v;
 					dv.x = sv.x;
@@ -314,10 +305,10 @@ void PspGuPropRenderer::render(const Math::Vector3d &position, float direction, 
 					                                  Math::Vector3d(sv.nx, sv.ny, sv.nz),
 					                                  baseRgb, lights);
 				}
-				pspGuWritebackCache64(_cpuLitScratch, b.vertexCount * sizeof(PropVertexCpuLit));
+				session->flushDataRange(cpuVerts, vBytes);
 				sceGumDrawArray(GU_TRIANGLES,
 				                GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
-				                (int)b.indexCount, b.indices, _cpuLitScratch);
+				                (int)b.indexCount, b.indices, cpuVerts);
 				_gfx->recordDrawCall();
 			}
 		}

@@ -35,7 +35,7 @@ bool PspThreadable::threadCreateAndStart(const char *threadName, int priority, i
 		return false;
 	}
 
-	_threadId = sceKernelCreateThread(threadName, __threadCallback, priority, stackSize, THREAD_ATTR_USER, 0);	// add VFPU support
+	_threadId = sceKernelCreateThread(threadName, __threadCallback, priority, stackSize, THREAD_ATTR_USER | (useVfpu ? (SceUInt)THREAD_ATTR_VFPU : 0u), 0);
 
 	if (_threadId < 0) {
 		PSP_ERROR("failed to create %s thread. Error code %d\n", threadName, _threadId);

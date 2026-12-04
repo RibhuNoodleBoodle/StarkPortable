@@ -71,8 +71,6 @@ private:
 	PspGuDriver *_gfx;
 	const Formats::BiffMesh *_cachedModel;
 	Common::Array<Batch> _batches;
-	PropVertexCpuLit *_cpuLitScratch;
-	uint32 _cpuLitScratchCap;
 	uint32 _lastDrawnFrameSeq;
 };
 

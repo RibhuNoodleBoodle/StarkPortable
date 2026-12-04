@@ -169,6 +169,7 @@ void AnimImages::selectFrame(uint32 frameIndex) {
 		// The original silently ignores this as well
 		warning("Request for frame %d for anim '%s' has been ignored, it is above max frame %d", frameIndex, getName().c_str(), _numFrames);
 		_currentFrame = 0;
+		return;
 	}
 
 	_currentFrame = frameIndex;
@@ -177,7 +178,10 @@ void AnimImages::selectFrame(uint32 frameIndex) {
 Visual *AnimImages::getVisual() {
 	Direction *direction = _directions[_currentDirection];
 	_currentFrameImage = direction->findChildWithIndex<Image>(_currentFrame);
-	return _currentFrameImage->getVisual();
+	if (!_currentFrameImage) {
+		_currentFrameImage = direction->findChildWithIndex<Image>(0);
+	}
+	return _currentFrameImage ? _currentFrameImage->getVisual() : nullptr;
 }
 
 void AnimImages::printData() {
